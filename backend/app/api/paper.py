@@ -199,6 +199,32 @@ def list_orders(request: Request, status: str | None = None, account: str = Quer
     return {"orders": orders}
 
 
+@router.get("/fills/by-date")
+def list_fills_by_date(request: Request, date: str = Query(...)):
+    """全部账户指定交易日的成交台账, 按账户分组供模拟盘历史弹窗展示。
+
+    `date` 使用成交台账的 `fill.date` (北京时间交易日), 与页面净值/持仓口径一致。
+    """
+    data_dir = _data_dir(request)
+    groups = []
+    for acc_id in paper.list_account_ids(data_dir):
+        acc = paper.get_account(data_dir, acc_id)
+        if acc is None:
+            continue
+        fills = [
+            fill for fill in paper.load_fills(data_dir, acc_id)
+            if fill.get("date") == date
+        ]
+        fills.sort(key=lambda f: (f.get("ts", ""), f.get("seq", 0)), reverse=True)
+        groups.append({
+            "account": acc_id,
+            "name": acc.get("name") or acc_id,
+            "status": acc.get("status", "active"),
+            "fills": fills,
+        })
+    return {"date": date, "groups": groups}
+
+
 @router.delete("/orders/{order_id}")
 def cancel_order(request: Request, order_id: str, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     order, err = paper.cancel_order(_data_dir(request), order_id, _acc(request, account))

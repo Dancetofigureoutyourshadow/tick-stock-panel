@@ -1402,6 +1402,14 @@ export interface PaperOrder {
   reason?: string | null
 }
 
+/** 模拟盘指定交易日成交记录: 按账户分组 (GET /api/paper/fills/by-date) */
+export interface PaperFillsByDateGroup {
+  account: string
+  name: string
+  status: 'active' | 'frozen'
+  fills: PaperFill[]
+}
+
 export interface PaperAutoRule {
   id: string
   name: string
@@ -5387,6 +5395,11 @@ export const api = {
     const q = p.toString()
     return request<{ orders: PaperOrder[] }>(`/api/paper/orders${q ? `?${q}` : ''}`)
   },
+
+  paperFillsByDate: (date: string) =>
+    request<{ date: string; groups: PaperFillsByDateGroup[] }>(
+      `/api/paper/fills/by-date?date=${encodeURIComponent(date)}`,
+    ),
 
   paperOrderCancel: (id: string, account?: string) =>
     request<{ order: PaperOrder }>(accUrl(`/api/paper/orders/${encodeURIComponent(id)}`, account), { method: 'DELETE' }),

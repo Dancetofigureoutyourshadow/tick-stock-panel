@@ -320,24 +320,44 @@ def sell_fee(qty: int, price: float, commission_pct: float, stamp_tax_pct: float
 
 
 # ── 涨跌停 (纯函数, 金融口径须测试) ─────────────────────
-def limit_pct(symbol: str, asset_type: str) -> float:
-    """涨跌停幅度。V1 简化: ST 未识别 (无名称数据), 基金统一 10%。
+def limit_pct(
+    symbol: str,
+    asset_type: str,
+    *,
+    day: _date | None = None,
+    data_dir: Path | None = None,
+) -> float | None:
+    """Use plugin history for date-dependent stock limits; funds retain 10%."""
+    from app.market_time import cn_today
+    from app.price_limits import price_limit_pct
+    from app.risk_warning import attach_st_status
 
-    股票: 创业板 300/301/302 与科创板 688/689 → 20%; 北交所 43/83/87/92 开头 → 30%; 其余 10%。
-    """
-    if asset_type == "etf":
-        return 0.10
-    code = symbol.split(".")[0]
-    if code.startswith(("300", "301", "302", "688", "689")):
-        return 0.20
-    if code.startswith(("43", "83", "87", "92")):
-        return 0.30
-    return 0.10
+    import polars as pl
+
+    trade_date = day or cn_today()
+    status = attach_st_status(
+        pl.DataFrame({"symbol": [symbol], "date": [trade_date]}),
+        data_dir=data_dir,
+    )
+    return price_limit_pct(
+        symbol,
+        trade_date,
+        is_risk_warning=status["is_st"][0],
+    )
 
 
-def limit_prices(prev_close: float, symbol: str, asset_type: str) -> tuple[float, float]:
-    """(涨停价, 跌停价)。股票 2 位小数, 基金 3 位小数。"""
-    pct = limit_pct(symbol, asset_type)
+def limit_prices(
+    prev_close: float,
+    symbol: str,
+    asset_type: str,
+    *,
+    day: _date | None = None,
+    data_dir: Path | None = None,
+) -> tuple[float, float]:
+    """(涨停价, 跌停价); historical stock status must be known when the rule needs it."""
+    pct = limit_pct(symbol, asset_type, day=day, data_dir=data_dir)
+    if pct is None:
+        raise ValueError(f"{symbol} {day}: 插件 ST 历史缺失，无法核定涨跌停")
     digits = 3 if asset_type == "etf" else 2
     return round(prev_close * (1 + pct), digits), round(prev_close * (1 - pct), digits)
 
@@ -700,7 +720,13 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
     # 涨跌停检查 (基于上一交易日 raw close; 无上日收盘则跳过检查 — 新股/数据缺失)
     prev = _prev_close(data_dir, symbol, asset_type, day)
     if prev is not None:
-        up, down = limit_prices(prev, symbol, asset_type)
+        up, down = limit_prices(
+            prev,
+            symbol,
+            asset_type,
+            day=_date.fromisoformat(day[:10]),
+            data_dir=data_dir,
+        )
         if side == "buy" and price >= up:
             _queue_or_expire(data_dir, order, acc, f"触及涨停 {up} 买不进 (模拟)", account_id)
             return None

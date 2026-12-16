@@ -18,15 +18,19 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as echarts from 'echarts'
 import { Banknote, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, ListChecks, PieChart, Plus, RefreshCw, Settings, ShieldAlert, SlidersHorizontal, Snowflake, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
 import { createPortal } from 'react-dom'
-import { api, type PaperCompareRow, type PaperFill, type PaperHolding, type PaperOrder, type PaperRound } from '@/lib/api'
+import { api, type PaperCompareRow, type PaperFill, type PaperFillsByDateGroup, type PaperHolding, type PaperOrder, type PaperRound } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { useQuoteStatus } from '@/lib/useSharedQueries'
 import { cn } from '@/lib/cn'
 import { fmtPct, priceColorClass } from '@/lib/format'
+import { cnToday } from '@/lib/kline'
 import { boardTag } from '@/components/stock-table/primitives'
+import type { ChartMarker, ChartPriceLine } from '@/lib/chart-types'
 import { PageHeader } from '@/components/PageHeader'
+import { DatePicker } from '@/components/DatePicker'
 import { Modal } from '@/components/Modal'
+import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
 import { executionApi, executionListKey } from './executionClient'
 
@@ -41,6 +45,12 @@ const STATUS_LABEL: Record<string, string> = {
   filled: '已成交',
   cancelled: '已撤单',
   expired: '已过期',
+}
+
+function fmtClock(ts: string): string {
+  if (!ts) return ''
+  const match = ts.match(/T(\d{2}:\d{2})/)
+  return match?.[1] ?? ''
 }
 
 function fmtMoney(v: number | null | undefined, digits = 2) {
@@ -155,6 +165,190 @@ function StatCard({ label, value, sub, valueClass, icon: Icon, iconCls }: {
       <div className={cn('mt-1 font-mono text-xl font-semibold tabular', valueClass)}>{value}</div>
       {sub && <div className="mt-0.5 text-[10px] text-muted">{sub}</div>}
     </div>
+  )
+}
+
+/** 历史成交记录弹窗: 默认当天, 可切换任意交易日; 后端按账户分组返回成交台账。 */
+export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
+  onClose: () => void
+  onSelectAccount: (account: string) => void
+}) {
+  const qc = useQueryClient()
+  const [date, setDate] = useState(() => cnToday())
+  const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
+  const q = useQuery({
+    queryKey: QK.paperFillsByDate(date),
+    queryFn: () => api.paperFillsByDate(date),
+    enabled: Boolean(date),
+  })
+  const data = q.data
+  const groups: PaperFillsByDateGroup[] = data?.groups ?? []
+  const total = groups.reduce((sum, group) => sum + group.fills.length, 0)
+  const fills = groups.flatMap(group => group.fills)
+  const selectedFill = fills.find(fill => fill.symbol === previewSymbol) ?? null
+  const nameSymbols = Array.from(new Set(fills.map(fill => fill.symbol).filter(Boolean)))
+  const namesQ = useQuery({
+    queryKey: QK.instrumentNames(nameSymbols),
+    queryFn: () => api.instrumentNames(nameSymbols),
+    enabled: nameSymbols.length > 0,
+    staleTime: 300000,
+  })
+  const symbolNames = namesQ.data?.names ?? {}
+  const previewAnnotations = useMemo(() => {
+    if (!previewSymbol) return { markers: [] as ChartMarker[], priceLines: [] as ChartPriceLine[] }
+    if (selectedFill && selectedFill.kind !== 'corp_action' && selectedFill.side !== 'corp_action') {
+      const sameDayFills = fills.filter(fill =>
+        fill.symbol === previewSymbol
+        && fill.date === selectedFill.date
+        && fill.kind !== 'corp_action'
+        && fill.side !== 'corp_action')
+      const markers: ChartMarker[] = sameDayFills.map(fill => ({
+        date: fill.date,
+        kind: fill.side === 'sell' ? 'sell' : 'buy',
+        label: `${fill.side === 'sell' ? '卖' : '买'} ${fmtMoney(fill.price ?? 0, 3)} ${fmtClock(fill.ts)}`,
+      }))
+      const entryPrice = sameDayFills.find(fill => fill.side === 'buy' && fill.price != null)?.price
+      const exitPrice = sameDayFills.find(fill => fill.side === 'sell' && fill.price != null)?.price
+      const priceLines: ChartPriceLine[] = []
+      if (entryPrice != null) priceLines.push({
+        value: entryPrice,
+        label: `买入 ${fmtMoney(entryPrice, 3)}`,
+        color: '#12B76A',
+        start: selectedFill.date,
+        end: selectedFill.date,
+      })
+      if (exitPrice != null) priceLines.push({
+        value: exitPrice,
+        label: `卖出 ${fmtMoney(exitPrice, 3)}`,
+        color: '#F04438',
+        start: selectedFill.date,
+        end: selectedFill.date,
+      })
+      return { markers, priceLines }
+    }
+    const symbolFills = fills.filter(fill =>
+      fill.symbol === previewSymbol && fill.kind !== 'corp_action' && fill.side !== 'corp_action' && fill.date)
+    const markers: ChartMarker[] = symbolFills.map(fill => ({
+      date: fill.date,
+      kind: fill.side === 'sell' ? 'sell' : 'buy',
+      label: (fill.side === 'sell' ? '卖 ' : '买 ') + fmtMoney(fill.price ?? 0, 3),
+    }))
+    const prices = symbolFills
+      .filter(fill => fill.side === 'buy' && fill.price != null && fill.price > 0)
+      .map(fill => fill.price as number)
+    return {
+      markers,
+      priceLines: prices.length
+        ? [{
+            value: prices.reduce((sum, price) => sum + price, 0) / prices.length,
+            label: '当日买入均价',
+            color: '#F59E0B',
+          }]
+        : [],
+    }
+  }, [fills, previewSymbol, selectedFill])
+
+  return (
+    <Modal onClose={onClose} labelledBy="paper-fills-by-date-title" panelClassName="w-[94vw] max-w-4xl bg-surface border border-border rounded-card shadow-xl">
+      <div className="flex items-center gap-2 border-b border-border px-4 py-3">
+        <History className="h-4 w-4 text-accent" />
+        <h2 id="paper-fills-by-date-title" className="text-sm font-semibold">成交记录</h2>
+        <span className="rounded-full bg-elevated px-2 py-px text-[10px] leading-4 text-muted">共 {total} 笔</span>
+        <div className="ml-auto flex items-center gap-2">
+          <span className="text-[10px] text-muted">交易日</span>
+          <DatePicker value={date} onChange={setDate} max={cnToday()} align="right" />
+          <button
+            onClick={() => setDate(cnToday())}
+            className="rounded-btn border border-border px-2 py-1 text-[10px] text-muted hover:border-accent/40 hover:text-accent"
+          >
+            回到当天
+          </button>
+          <button
+            onClick={() => q.refetch()}
+            disabled={q.isFetching}
+            className="rounded p-1 text-muted transition-colors hover:bg-elevated hover:text-foreground disabled:opacity-50"
+            title="刷新成交记录"
+          >
+            <RefreshCw className={cn('h-3.5 w-3.5', q.isFetching && 'animate-spin')} />
+          </button>
+        </div>
+        <button onClick={onClose} className="rounded p-1 text-muted transition-colors hover:bg-elevated hover:text-foreground" title="关闭">
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+      <div className="max-h-[70vh] overflow-y-auto p-4">
+        {q.isLoading ? (
+          <div className="py-10 text-center text-xs text-muted">加载中…</div>
+        ) : q.isError ? (
+          <div className="py-10 text-center text-xs text-danger">
+            成交记录加载失败
+            <button onClick={() => q.refetch()} className="ml-2 rounded-btn border border-border px-2 py-0.5 text-xs text-secondary hover:text-foreground">重试</button>
+          </div>
+        ) : total === 0 ? (
+          <div className="py-10 text-center text-xs text-muted">{date} 没有成交记录</div>
+        ) : (
+          <div className="space-y-3">
+            {groups.filter(group => group.fills.length > 0).map(group => (
+              <section key={group.account} className="rounded-card border border-border bg-base/40">
+                <div className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
+                  <button
+                    onClick={() => onSelectAccount(group.account)}
+                    className="min-w-0 truncate text-xs font-medium text-accent hover:underline"
+                    title="展开该账户"
+                  >
+                    {group.name}
+                  </button>
+                  <span className="truncate font-mono text-[10px] text-muted">{group.account}</span>
+                  {group.status === 'frozen' && <span className="rounded-full bg-warning/15 px-1.5 py-px text-[9px] leading-4 text-warning">冻结</span>}
+                  <span className="ml-auto shrink-0 text-[10px] text-muted">{group.fills.length} 笔</span>
+                </div>
+                <div className="divide-y divide-border/40">
+                  {group.fills.map((fill, index) => (
+                    <button
+                      key={`${fill.order_id ?? 'corp'}-${fill.symbol}-${index}`}
+                      onClick={() => setPreviewSymbol(fill.symbol)}
+                      title={`查看 ${fill.symbol} 分时与成交价格线`}
+                      className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 text-left text-xs transition-colors hover:bg-elevated/40"
+                    >
+                      <span className={cn('w-8 shrink-0 font-medium', fill.side === 'buy' ? 'text-bull' : fill.side === 'sell' ? 'text-bear' : 'text-warning')}>
+                        {fill.side === 'buy' ? '买入' : fill.side === 'sell' ? '卖出' : '除权'}
+                      </span>
+                      <span className="shrink-0 font-mono">{fill.symbol}</span>
+                      <span className="w-24 shrink-0 truncate text-secondary">{symbolNames[fill.symbol] || '--'}</span>
+                      <span className="w-16 shrink-0 text-right font-mono">{fill.qty ?? '--'}</span>
+                      <span className={cn('shrink-0 font-mono', priceColorClass(fill.price ?? 0))}>
+                        {fill.price != null ? fmtMoney(fill.price, 3) : '--'}
+                      </span>
+                      <span className="shrink-0 text-muted" title={fill.ts}>
+                        {fill.ts ? new Date(fill.ts).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }) : '--'}
+                      </span>
+                      {fill.fee != null && <span className="shrink-0 text-muted">费 {fmtMoney(fill.fee)}</span>}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="flex justify-end gap-2 border-t border-border px-4 py-3">
+        <button
+          onClick={() => { qc.invalidateQueries({ queryKey: QK.paperAll }); void q.refetch() }}
+          className="rounded-btn border border-border px-3 py-1 text-xs text-secondary hover:text-foreground"
+        >
+          刷新全部模拟盘数据
+        </button>
+        <button onClick={onClose} className="rounded-btn bg-accent px-3 py-1 text-xs font-medium text-white hover:bg-accent/90">关闭</button>
+      </div>
+      <StockPreviewDialog
+        symbol={previewSymbol}
+        name={previewSymbol ? symbolNames[previewSymbol] : undefined}
+        strategyDate={date}
+        chartMarkers={previewAnnotations.markers}
+        extraPriceLines={previewAnnotations.priceLines}
+        onClose={() => setPreviewSymbol(null)}
+      />
+    </Modal>
   )
 }
 
@@ -1506,6 +1700,7 @@ function SortTh({ label, sortKey, sort, onSort, align = 'left', title }: {
 function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
   const [createOpen, setCreateOpen] = useState(false)
   const [baseOpen, setBaseOpen] = useState(false)
+  const [fillsOpen, setFillsOpen] = useState(false)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<PaperCompareRow | null>(null)
   const qc = useQueryClient()
@@ -1592,6 +1787,14 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
             >
               <RefreshCw className={cn('h-3 w-3', cmpQ.isFetching && 'animate-spin')} />
               刷新
+            </button>
+            <button
+              onClick={() => setFillsOpen(true)}
+              className="flex items-center gap-1 rounded-btn border border-border px-2 py-1 text-[11px] text-muted transition-colors hover:border-accent/40 hover:text-accent"
+              title="按交易日查看模拟盘成交记录，按账户分组"
+            >
+              <History className="h-3 w-3" />
+              成交记录
             </button>
           </div>
         }
@@ -1693,6 +1896,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                       return (
                         <Fragment key={r.account}>
                           <tr
+                            data-paper-account={r.account}
                             className={cn(
                               'cursor-pointer border-t border-border/50 transition-colors hover:bg-elevated/40',
                               open && 'bg-elevated/30',
@@ -1798,6 +2002,18 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
       </div>
       {createOpen && <BatchCreateModal onClose={() => setCreateOpen(false)} onCreated={() => setCreateOpen(false)} />}
       {baseOpen && <BaseDefaultsModal onClose={() => setBaseOpen(false)} />}
+      {fillsOpen && (
+        <PaperFillsByDateModal
+          onClose={() => setFillsOpen(false)}
+          onSelectAccount={(account) => {
+            setExpanded(account)
+            setFillsOpen(false)
+            requestAnimationFrame(() => {
+              document.querySelector(`[data-paper-account="${CSS.escape(account)}"]`)?.scrollIntoView({ block: 'center' })
+            })
+          }}
+        />
+      )}
       {deleting && (
         <DeleteAccountModal
           acc={deleting.account}
@@ -2118,13 +2334,14 @@ export function Paper() {
 
 /** 账户操作面板 (原单账户视图主体): 在对比榜单行展开内渲染, 免跳转。
  *  含总览卡/净值曲线/持仓/订单与成交/回合明细/下单/跟单规则/费用设置/冻结/删除。 */
-function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; onDeleted?: () => void }) {
+export function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; onDeleted?: () => void }) {
   const qc = useQueryClient()
   const [tab, setTab] = useState<'orders' | 'trades' | 'rounds'>('orders')
   const [feeOpen, setFeeOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [showAllOrders, setShowAllOrders] = useState(false)
   const [showAllTrades, setShowAllTrades] = useState(false)
+  const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
 
   const overviewQ = useQuery({ queryKey: QK.paperOverview(acc), queryFn: () => api.paperOverview(acc) })
   const ordersQ = useQuery({ queryKey: QK.paperOrders(acc), queryFn: () => api.paperOrders(undefined, acc) })
@@ -2161,6 +2378,25 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
     mutationFn: (on: boolean) => api.paperSettings({ queue_limit_orders: on }, acc),
     onSuccess: invalidateAll,
   })
+
+  // 模拟盘个股详情图: 当前账户该标的全部历史成交作买卖点, 有持仓时用均价画水平线
+  const previewAnnotations = useMemo(() => {
+    if (!previewSymbol) return { markers: [] as ChartMarker[], priceLines: [] as ChartPriceLine[] }
+    const fills: PaperFill[] = tradesQ.data?.fills ?? []
+    const holds: PaperHolding[] = overviewQ.data?.holdings ?? []
+    const markers: ChartMarker[] = fills
+      .filter(f => f.symbol === previewSymbol && f.kind !== 'corp_action' && f.side !== 'corp_action' && !!f.date)
+      .map(f => ({
+        date: f.date,
+        kind: f.side === 'buy' ? 'buy' : 'sell',
+        label: (f.side === 'buy' ? '买 ' : '卖 ') + String(f.price ?? ''),
+      }))
+    const holding = holds.find(h => h.symbol === previewSymbol)
+    const priceLines: ChartPriceLine[] = holding && holding.avg_cost > 0
+      ? [{ value: holding.avg_cost, color: '#F59E0B' }]
+      : []
+    return { markers, priceLines }
+  }, [previewSymbol, tradesQ.data, overviewQ.data])
 
   if (overviewQ.isLoading) {
     return <div className="py-8 text-center text-xs text-muted">加载中…</div>
@@ -2299,10 +2535,17 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                     {holdings.map(h => (
                       <tr key={h.symbol} className="border-t border-border/50 transition-colors hover:bg-elevated/40">
                         <td className="py-1.5 font-sans">
-                          {h.symbol}
-                          {symbolNames[h.symbol] && (
-                            <span className="ml-1.5 text-[10px] text-muted">{symbolNames[h.symbol]}</span>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => setPreviewSymbol(h.symbol)}
+                            title={`查看 ${h.symbol} 股票详情`}
+                            className="inline-flex max-w-full items-center gap-1 rounded px-0.5 py-0.5 text-left transition-colors hover:bg-elevated/60 hover:text-accent cursor-pointer"
+                          >
+                            <span>{h.symbol}</span>
+                            {symbolNames[h.symbol] && (
+                              <span className="ml-0.5 text-[10px] text-muted">{symbolNames[h.symbol]}</span>
+                            )}
+                          </button>
                         </td>
                         <td className="py-1.5 text-right">{h.qty}</td>
                         <td className="py-1.5 text-right text-muted">{h.available_qty}</td>
@@ -2377,10 +2620,17 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                       <span className={cn('w-8 shrink-0 font-medium', o.side === 'buy' ? 'text-bull' : 'text-bear')}>
                         {o.side === 'buy' ? '买入' : '卖出'}
                       </span>
-                      <span className="w-24 shrink-0 font-mono">{o.symbol}</span>
-                      {symbolNames[o.symbol] && (
-                        <span className="w-24 shrink-0 truncate text-[11px] text-muted" title={symbolNames[o.symbol]}>{symbolNames[o.symbol]}</span>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPreviewSymbol(o.symbol)}
+                        title={`查看 ${o.symbol} 股票详情`}
+                        className="flex shrink-0 items-center gap-2 rounded px-0.5 py-0.5 text-left transition-colors hover:bg-elevated/60 cursor-pointer"
+                      >
+                        <span className="font-mono">{o.symbol}</span>
+                        {symbolNames[o.symbol] && (
+                          <span className="w-24 truncate text-[11px] text-muted">{symbolNames[o.symbol]}</span>
+                        )}
+                      </button>
                       <span className="w-16 shrink-0 font-mono text-right">{o.qty}</span>
                       <span className="w-16 shrink-0 text-muted">{ORDER_TYPE_LABEL[o.order_type]}</span>
                       <span className={cn(
@@ -2415,16 +2665,23 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                     <div key={`${f.seq}-${f.order_id ?? 'corp'}`} className="flex items-center gap-2 rounded-btn px-2 py-1.5 font-mono text-xs hover:bg-elevated/50">
                       <span className="w-14 shrink-0 text-muted">{f.date}</span>
                       {f.kind === 'corp_action' ? (
-                        <span className="text-accent">除权 ×{f.factor} ({f.symbol}: {f.qty_before} → )</span>
+                        <span className="text-accent">除权 ×{f.factor} (<button type="button" onClick={() => setPreviewSymbol(f.symbol)} title={`查看 ${f.symbol} 股票详情`} className="cursor-pointer hover:underline">{f.symbol}</button>: {f.qty_before} → )</span>
                       ) : (
                         <>
                           <span className={cn('w-8 shrink-0 font-sans font-medium', f.side === 'buy' ? 'text-bull' : 'text-bear')}>
                             {f.side === 'buy' ? '买入' : '卖出'}
                           </span>
-                          <span className="w-24 shrink-0">{f.symbol}</span>
-                          {symbolNames[f.symbol] && (
-                            <span className="w-24 shrink-0 truncate font-sans text-[11px] text-muted" title={symbolNames[f.symbol]}>{symbolNames[f.symbol]}</span>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => setPreviewSymbol(f.symbol)}
+                            title={`查看 ${f.symbol} 股票详情`}
+                            className="flex shrink-0 items-center gap-2 rounded px-0.5 py-0.5 text-left font-sans transition-colors hover:bg-elevated/60 cursor-pointer"
+                          >
+                            <span className="font-mono">{f.symbol}</span>
+                            {symbolNames[f.symbol] && (
+                              <span className="w-24 truncate text-[11px] text-muted">{symbolNames[f.symbol]}</span>
+                            )}
+                          </button>
                           <span className="w-16 shrink-0 text-right">{f.qty}</span>
                           <span className="w-20 shrink-0 text-right">@ {fmtMoney(f.price, 3)}</span>
                           <span className="w-16 shrink-0 text-right text-muted">费 {fmtMoney(f.fee)}</span>
@@ -2454,8 +2711,15 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                         {rounds.map((rt, i) => (
                           <tr key={`${rt.symbol}-${rt.open_date}-${rt.close_date}-${i}`} className="border-t border-border/50 transition-colors hover:bg-elevated/40">
                             <td className="py-1.5 font-sans">
-                              {rt.symbol}
-                              {symbolNames[rt.symbol] && <span className="ml-1.5 text-[10px] text-muted">{symbolNames[rt.symbol]}</span>}
+                              <button
+                                type="button"
+                                onClick={() => setPreviewSymbol(rt.symbol)}
+                                title={`查看 ${rt.symbol} 股票详情`}
+                                className="inline-flex max-w-full items-center gap-1 rounded px-0.5 py-0.5 text-left transition-colors hover:bg-elevated/60 hover:text-accent cursor-pointer"
+                              >
+                                <span>{rt.symbol}</span>
+                                {symbolNames[rt.symbol] && <span className="ml-0.5 text-[10px] text-muted">{symbolNames[rt.symbol]}</span>}
+                              </button>
                             </td>
                             <td className="py-1.5 text-right">{rt.qty}</td>
                             <td className="py-1.5 text-right text-muted">{rt.open_date}</td>
@@ -2547,6 +2811,13 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
           }}
         />
       )}
+      <StockPreviewDialog
+        symbol={previewSymbol}
+        name={previewSymbol ? symbolNames[previewSymbol] : undefined}
+        chartMarkers={previewAnnotations.markers}
+        extraPriceLines={previewAnnotations.priceLines}
+        onClose={() => setPreviewSymbol(null)}
+      />
     </div>
   )
 }

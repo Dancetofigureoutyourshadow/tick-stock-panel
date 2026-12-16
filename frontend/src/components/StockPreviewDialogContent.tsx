@@ -22,6 +22,7 @@ import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { PriceAlertDialog } from '@/components/stock-analysis/PriceAlertDialog'
 import { buildMonitorPriceLines } from '@/lib/price-alerts'
 import { useCapabilityMatrix, usePreferences } from '@/lib/useSharedQueries'
+import type { ChartMarker, ChartPriceLine } from '@/lib/chart-types'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { storage } from '@/lib/storage'
 import { navItemKey, type NavItem } from '@/lib/listNav'
@@ -65,6 +66,10 @@ export interface Props {
   navList?: NavItem[]
   /** 切股回调: 收到目标 symbol/name, 由调用方更新预览状态 */
   onNavigate?: (symbol: string, name?: string) => void
+  /** 外部买卖标记 (如模拟盘成交): 叠加到日K图 */
+  chartMarkers?: ChartMarker[]
+  /** 外部价格线 (如模拟盘持仓成本): 与监控价格线合并 */
+  extraPriceLines?: ChartPriceLine[]
 }
 
 const DEFAULT_DAILY_VISIBLE_BARS = 60
@@ -122,7 +127,7 @@ function fmtAbnormalCalcTime(asofSec: number): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
-export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose, triggerInfo, navList: navListSource, onNavigate }: Props) {
+export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose, triggerInfo, navList: navListSource, onNavigate, chartMarkers, extraPriceLines }: Props) {
   const panelId = useId()
   const sidePanelId = `${panelId}-side`
   const { data: prefs, isPending: preferencesLoading } = usePreferences()
@@ -232,6 +237,10 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
   const monitorPriceLines = useMemo(
     () => symbol ? buildMonitorPriceLines(monitorRules.data?.rules ?? [], symbol) : [],
     [monitorRules.data?.rules, symbol],
+  )
+  const mergedPriceLines = useMemo(
+    () => [...monitorPriceLines, ...(extraPriceLines ?? [])],
+    [monitorPriceLines, extraPriceLines],
   )
   const watchlistEntry = useMemo(
     () => (watchlist.data?.symbols ?? []).find(s => s.symbol === symbol),
@@ -1307,7 +1316,8 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
                   minuteQueryDays={sharedMinuteDays}
                   rangeControl={rangeControl}
                   visibleBars={dailyVisibleBars}
-                  priceLines={monitorPriceLines}
+                  markers={chartMarkers}
+                  priceLines={mergedPriceLines}
                   onPriceDoubleClick={openPriceAlert}
                   refetchIntervalMs={historical ? undefined : intradayRefetchMs}
                   prefetchSymbols={prefetchSymbols}
@@ -1323,7 +1333,7 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
                   renderer="lightweight"
                   height={480}
                   refetchIntervalMs={historical ? undefined : intradayRefetchMs}
-                  priceLines={monitorPriceLines}
+                  priceLines={mergedPriceLines}
                   onPriceDoubleClick={openPriceAlert}
                 /> : <StockMultiDayIntradayChart
                   customIndicators
@@ -1333,7 +1343,7 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
                   asOf={historical ? strategyDate : undefined}
                   height={480}
                   refetchIntervalMs={historical ? undefined : intradayRefetchMs}
-                  priceLines={monitorPriceLines}
+                  priceLines={mergedPriceLines}
                   onPriceDoubleClick={openPriceAlert}
                 />
               ) : selectedTab && TabContent && (

@@ -753,3 +753,16 @@ def test_limit_pct_star_689():
     # 科创板 689 号段 (存托凭证, 如 689009.SH 九号公司) 为 ±20%,
     # 与 price_limits.board_limit_pct 一致
     assert paper.limit_pct("689009.SH", "stock") == 0.20
+
+
+def test_paper_limit_uses_point_in_time_st_history(tmp_path):
+    from tests.st_history_fixtures import write_st_events
+
+    day = date(2025, 1, 2)
+    write_st_events(tmp_path, {"600001.SH": False, "600002.SH": True})
+
+    assert paper.limit_pct("600001.SH", "stock", day=day, data_dir=tmp_path) == 0.10
+    assert paper.limit_pct("600002.SH", "stock", day=day, data_dir=tmp_path) == 0.05
+    assert paper.limit_pct("600003.SH", "stock", day=day, data_dir=tmp_path) is None
+    with pytest.raises(ValueError, match="ST 历史缺失"):
+        paper.limit_prices(10.0, "600003.SH", "stock", day=day, data_dir=tmp_path)

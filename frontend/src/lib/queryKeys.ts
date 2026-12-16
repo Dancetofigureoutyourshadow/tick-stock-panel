@@ -204,6 +204,7 @@ export const QK = {
   paperAccounts:        ['paper', 'accounts'] as const,
   paperOverview:        (acc: string) => ['paper', 'overview', acc] as const,
   paperOrders:          (acc: string) => ['paper', 'orders', acc] as const,
+  paperFillsByDate:     (date: string) => ['paper', 'fills', 'by-date', date] as const,
   paperTrades:          (acc: string) => ['paper', 'trades', acc] as const,
   paperNav:             (acc: string) => ['paper', 'nav', acc] as const,
   paperStats:           (acc: string) => ['paper', 'stats', acc] as const,

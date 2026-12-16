@@ -56,6 +56,7 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "GET /api/paper/auto_rules",
     "POST /api/paper/auto_rules/{rule_id}/enabled",
     "GET /api/paper/compare",
+    "GET /api/paper/fills/by-date",
     "POST /api/paper/freeze",
     "GET /api/paper/nav",
     "POST /api/paper/orders",

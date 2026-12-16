@@ -105,6 +105,35 @@ def test_order_amount_mode_auto_converts(client: TestClient):
     assert client.post("/api/paper/orders", json={"symbol": "600519.SH", "side": "buy", "amount": 100}).status_code == 400
 
 
+def test_fills_by_date_grouped_by_account(client: TestClient, tmp_path: Path):
+    """成交记录接口: 按账户分组, 只返回指定交易日台账, 不泄漏其他日期。"""
+    from app.strategy import paper
+
+    client.post("/api/paper/account", json={"initial_cash": 1000000, "name": "主账户"})
+    client.post("/api/paper/account", json={"initial_cash": 1000000, "account_id": "acc_a", "name": "策略A"})
+
+    today_fill = {
+        "seq": 2, "ts": "2026-12-10T15:00:00+08:00", "date": "2026-12-10",
+        "order_id": "o2", "symbol": "000002.SZ", "asset_type": "stock",
+        "side": "buy", "qty": 100, "price": 10.0, "fee": 5.0, "kind": "fill",
+    }
+    old_fill = {**today_fill, "seq": 1, "date": "2026-12-09", "order_id": "o1", "symbol": "000001.SZ"}
+    paper._append_fill(tmp_path, old_fill, "acc_a")
+    paper._append_fill(tmp_path, today_fill, "acc_a")
+    paper._append_fill(tmp_path, today_fill, "default")
+
+    body = client.get("/api/paper/fills/by-date?date=2026-12-10").json()
+    assert body["date"] == "2026-12-10"
+    assert [g["account"] for g in body["groups"]] == ["default", "acc_a"]
+    assert len(body["groups"][0]["fills"]) == 1
+    assert len(body["groups"][1]["fills"]) == 1
+    assert body["groups"][1]["name"] == "策略A"
+    assert body["groups"][1]["fills"][0]["symbol"] == "000002.SZ"
+
+    empty = client.get("/api/paper/fills/by-date?date=2026-12-08").json()
+    assert all(not group["fills"] for group in empty["groups"])
+
+
 def test_freeze_blocks_new_orders(client: TestClient):
     client.post("/api/paper/account", json={"initial_cash": 100000})
     assert client.post("/api/paper/freeze?frozen=true").status_code == 200

@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-FILES = ("plugin.yaml", "provider.py", "client.py", "README.md")
+FILES = ("plugin.yaml", "provider.py", "client.py", "README.md", "requirements.txt")
 
 
 def build(output: Path) -> str:

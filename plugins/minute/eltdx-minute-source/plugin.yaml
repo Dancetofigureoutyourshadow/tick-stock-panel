@@ -1,5 +1,5 @@
 name: eltdx_minute
-version: 0.1.2
+version: 0.1.3
 plugin_api_version: 1
 display_name: ELTDX 分钟K
 runtime: none
@@ -11,7 +11,7 @@ requires_python: '>=3.11'
 platforms: [darwin-arm64, darwin-x86_64, linux-x86_64, linux-aarch64, win32-amd64]
 requires:
   - 'polars>=1.44,<1.45'
-  - 'eltdx>=3.3.5'
+  - 'eltdx>=3.3.7,<3.4'
 description: |
   ## ELTDX 1 分钟 K
   通过 eltdx 直连通达信 7709 行情主站，只接管面板的 `minute` 能力，不改变日 K、实时快照、
@@ -26,7 +26,7 @@ description: |
 usage_notes:
   - '只声明 `minute`，不声明 `full_minute`；全量分钟仍回退 TickFlow。'
   - '指数分钟暂不支持；需要指数分钟时继续使用腾讯分钟源。'
-  - '安装前需在 backend 虚拟环境执行 `pip install "eltdx>=3.3.5"`。'
-install_hint: '先在 backend 虚拟环境安装 eltdx：".venv/bin/python -m pip install \"eltdx>=3.3.5\""，再导入本插件 ZIP。'
+  - '先按 README 使用随包附带的 requirements.txt 安装 ELTDX 原生 wheel，再导入 ZIP。'
+install_hint: '在项目根目录执行 uv pip install --python backend/.venv/bin/python --only-binary eltdx -r plugins/minute/eltdx-minute-source/requirements.txt。'
 homepage: https://github.com/electkismet/eltdx
 homepage_label: 'ELTDX GitHub'

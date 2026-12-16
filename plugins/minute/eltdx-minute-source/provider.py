@@ -32,7 +32,8 @@ WORKERS = 4
 OUTPUT_ROWS = 50_000
 OUTPUT_SYMBOLS = 50
 MINUTE_HISTORY_DAYS = 90
-MIN_ELTDX_VERSION = "3.3.5"
+MIN_ELTDX_VERSION = "3.3.7"
+INSTALL_HINT = "请按插件说明使用 requirements.txt 安装 ELTDX 原生 wheel 到后端虚拟环境"
 
 
 def _now() -> datetime:
@@ -76,10 +77,16 @@ def _module_version() -> str:
         return ""
 
 
+def _load_native_library() -> None:
+    from eltdx._native_abi import load_native
+
+    load_native()
+
+
 def availability() -> tuple[bool, str]:
     """Local readiness only; no network request at application startup."""
     if not _module_available():
-        return False, '未安装 eltdx，请先在 backend 虚拟环境执行：pip install "eltdx>=3.3.5"'
+        return False, f"未安装 eltdx；{INSTALL_HINT}"
     version = _module_version()
     if version:
         try:
@@ -89,6 +96,10 @@ def availability() -> tuple[bool, str]:
                 return False, f"eltdx 版本过低（当前 {version}，需要 >= {MIN_ELTDX_VERSION}）"
         except Exception as exc:  # noqa: BLE001 — metadata format is not worth failing startup for
             logger.debug("eltdx version parse failed: %s", exc)
+    try:
+        _load_native_library()
+    except (ImportError, OSError, RuntimeError) as exc:
+        return False, f"eltdx 原生扩展无法加载（{type(exc).__name__}）；{INSTALL_HINT}"
     return True, "已就绪；通过 eltdx 直连 1 分钟 K（股票/ETF）"
 
 

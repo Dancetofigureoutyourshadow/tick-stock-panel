@@ -255,17 +255,30 @@ def test_test_dataset_rejects_unknown_dataset():
     "available,version,expected",
     [
         (False, "", False),
-        (True, "3.3.4", False),
-        (True, "3.3.5", True),
+        (True, "3.3.6", False),
+        (True, "3.3.7", True),
         (True, "", True),
     ],
 )
 def test_availability(monkeypatch, available, version, expected):
     monkeypatch.setattr(provider_module, "_module_available", lambda: available)
     monkeypatch.setattr(provider_module, "_module_version", lambda: version)
+    monkeypatch.setattr(provider_module, "_load_native_library", lambda: None)
     ok, reason = provider_module.availability()
     assert ok is expected
     assert isinstance(reason, str) and reason
+
+
+def test_availability_rejects_unloadable_native_library(monkeypatch):
+    def fail():
+        raise OSError("native load failed")
+
+    monkeypatch.setattr(provider_module, "_module_available", lambda: True)
+    monkeypatch.setattr(provider_module, "_module_version", lambda: "3.3.7")
+    monkeypatch.setattr(provider_module, "_load_native_library", fail)
+    ok, reason = provider_module.availability()
+    assert not ok
+    assert "原生扩展无法加载" in reason
 
 
 def test_close_is_idempotent():
@@ -281,13 +294,13 @@ def test_plugin_zip_is_inspectable(monkeypatch):
     monkeypatch.setattr(packages, "compatibility", lambda _doc: [])
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        for filename in ("plugin.yaml", "provider.py", "client.py", "README.md"):
+        for filename in ("plugin.yaml", "provider.py", "client.py", "README.md", "requirements.txt"):
             archive.writestr(filename, (ROOT / filename).read_bytes())
     preview, files = packages.inspect_archive(buffer.getvalue())
     assert preview["errors"] == []
     assert preview["manifest"]["name"] == "eltdx_minute"
     assert preview["manifest"]["datasets"] == ["minute"]
-    assert set(files) == {"plugin.yaml", "provider.py", "client.py", "README.md"}
+    assert set(files) == {"plugin.yaml", "provider.py", "client.py", "README.md", "requirements.txt"}
 
 
 def test_time_contract_stays_fail_closed():

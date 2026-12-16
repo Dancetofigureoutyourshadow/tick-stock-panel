@@ -22,6 +22,7 @@ import polars as pl
 
 from app.market_time import cn_today
 from app.parquet import parquet_glob
+from app.risk_warning import attach_repo_st_status, exclude_st_expr, repo_st_history
 from app.services.fs_utils import atomic_write_parquet
 
 logger = logging.getLogger(__name__)
@@ -358,6 +359,7 @@ def _compute_batch(repo, enriched_dir, instruments, historical_shares,
             df, instruments,
             needed={"signal_limit_up", "signal_limit_down", "signal_broken_limit_up"},
             historical_shares=historical_shares,
+            st_history=repo_st_history(repo),
         )
     # 晋级率需要昨日连板数: 在裁掉 warmup 之前先按 symbol 平移,
     # 保证每批首日的 _prev_consec 来自 warmup 的最后一个交易日而非 null。
@@ -380,6 +382,7 @@ def _scan_enriched_fallback(
     *,
     index_pct_map: dict | None = None,
     excluded_symbols: list[str] | None = None,
+    exclude_st: bool = False,
 ) -> pl.DataFrame | None:
     """缓存不覆盖时的慢路径: 分批扫描并直接返回日级环境聚合。
 
@@ -422,6 +425,9 @@ def _scan_enriched_fallback(
             if df.is_empty():
                 return None
             df = _filter_excluded_symbols(df, excluded_symbols)
+            if exclude_st:
+                df = attach_repo_st_status(df, repo)
+                df = df.filter(exclude_st_expr(df.columns))
             result = _aggregate_daily(df, index_pct_map)
             return result if not result.is_empty() else None
 
@@ -438,6 +444,9 @@ def _scan_enriched_fallback(
             if df.is_empty():
                 continue
             df = _filter_excluded_symbols(df, excluded_symbols)
+            if exclude_st:
+                df = attach_repo_st_status(df, repo)
+                df = df.filter(exclude_st_expr(df.columns))
             daily = _aggregate_daily(df, index_pct_map)
             if not daily.is_empty():
                 daily_parts.append(daily)
@@ -481,13 +490,6 @@ def run_regime_batch(repo, start: date, end: date) -> pl.DataFrame:
         exclude_st = _prefs_st.get_sentiment_exclude_st()
     except Exception:
         exclude_st = True
-    excluded_symbols: list[str] = []
-    if exclude_st:
-        from app.services.market_mainline import load_risk_warning_symbols
-
-        st_syms = load_risk_warning_symbols(repo.store.data_dir)
-        excluded_symbols = sorted(st_syms)
-
     # enriched 多日数据(优先缓存)。慢路径在每批内部完成过滤和日级聚合,
     # 避免把所有批次的个股明细同时保留到最终 group_by。
     df = repo.get_enriched_range(start, end)
@@ -498,14 +500,16 @@ def run_regime_batch(repo, start: date, end: date) -> pl.DataFrame:
             start,
             end,
             index_pct_map=index_pct_map,
-            excluded_symbols=excluded_symbols,
+            exclude_st=exclude_st,
         )
         if result is None or result.is_empty():
             logger.info("regime batch: no enriched data for [%s~%s]", start, end)
             return pl.DataFrame()
         return result
 
-    df = _filter_excluded_symbols(df, excluded_symbols)
+    if exclude_st:
+        df = attach_repo_st_status(df, repo)
+        df = df.filter(exclude_st_expr(df.columns))
     if df.is_empty():
         return pl.DataFrame()
 
@@ -524,7 +528,14 @@ def regime_path(data_dir: Path) -> Path:
 # (path, mtime_ns, size) 签名缓存 — regime 三个端点每请求各读一次全量 parquet,
 # 重算/导入改变文件后 mtime 变化自动失效; Polars 帧由调用方只读 (操作均为函数式)
 _REGIME_HISTORY_CACHE: pl.DataFrame | None = None
-_REGIME_HISTORY_SIG: tuple[str, int, int] | None = None
+_REGIME_HISTORY_SIG: tuple[str, int, int, str] | None = None
+
+
+def _stored_regime_history(data_dir: Path) -> pl.DataFrame:
+    try:
+        return pl.read_parquet(regime_path(data_dir), glob=False)
+    except FileNotFoundError:
+        return pl.DataFrame()
 
 
 def load_regime_history(data_dir: Path) -> pl.DataFrame:
@@ -532,13 +543,20 @@ def load_regime_history(data_dir: Path) -> pl.DataFrame:
     global _REGIME_HISTORY_CACHE, _REGIME_HISTORY_SIG
     p = regime_path(data_dir)
     try:
-        sig = (str(p), p.stat().st_mtime_ns, p.stat().st_size)
+        from app.risk_warning import history_version
+
+        stat = p.stat()
+        current_version = history_version(data_dir)
+        sig = (str(p), stat.st_mtime_ns, stat.st_size, current_version)
     except OSError:
         return pl.DataFrame()
     if _REGIME_HISTORY_CACHE is not None and sig == _REGIME_HISTORY_SIG:
         return _REGIME_HISTORY_CACHE
     try:
-        df = pl.read_parquet(p, glob=False)
+        df = _stored_regime_history(data_dir)
+        if "_st_history_version" not in df.columns:
+            return pl.DataFrame()
+        df = df.filter(pl.col("_st_history_version") == current_version)
         _REGIME_HISTORY_CACHE = df
         _REGIME_HISTORY_SIG = sig
         return df
@@ -554,9 +572,14 @@ def refresh_phase_labels(data_dir: Path, *, start: date | None = None) -> int:
     因此每次 upsert 后调用本函数整体重标并写回。行数为天数(千级), 开销可忽略。
     返回标注的天数; 阶段列缺失所需指标(旧 schema 未重算)时返回 0。
     """
+    from app.risk_warning import history_version
     from app.services.market_phase import classify_phase_series
 
-    df = load_regime_history(data_dir)
+    stored = _stored_regime_history(data_dir)
+    if "_st_history_version" not in stored.columns:
+        return 0
+    current = (pl.col("_st_history_version") == history_version(data_dir)).fill_null(False)
+    df = stored.filter(current)
     required = {"date", "max_consecutive", "first_board", "ge2_count", "promo_rate", "seal_rate"}
     if df.is_empty() or not required.issubset(df.columns):
         return 0
@@ -567,15 +590,24 @@ def refresh_phase_labels(data_dir: Path, *, start: date | None = None) -> int:
         return 0
     if start is not None:
         labeled = pl.concat([df.filter(pl.col("date") < start), labeled.filter(pl.col("date") >= start)], how="diagonal_relaxed").sort("date")
-    atomic_write_parquet(labeled, regime_path(data_dir))
+    combined = pl.concat([stored.filter(~current), labeled], how="diagonal_relaxed").sort("date")
+    atomic_write_parquet(combined, regime_path(data_dir))
     return labeled.height
 
 
 def replace_regime_range(data_dir: Path, start: date, end: date, new_rows: pl.DataFrame) -> None:
     """历史修正允许删除已不再存在的统计行, 不保留旧的假结果。"""
-    old = load_regime_history(data_dir)
+    from app.risk_warning import history_version
+
+    if not new_rows.is_empty():
+        new_rows = new_rows.with_columns(
+            pl.lit(history_version(data_dir)).alias("_st_history_version")
+        )
+    old = _stored_regime_history(data_dir)
     kept = old.filter(~pl.col("date").is_between(start, end)) if not old.is_empty() else old
-    combined = pl.concat([kept, new_rows], how="diagonal_relaxed").sort("date")
+    combined = pl.concat([kept, new_rows], how="diagonal_relaxed")
+    if "date" in combined.columns:
+        combined = combined.sort("date")
     atomic_write_parquet(combined, regime_path(data_dir))
 
 
@@ -591,7 +623,12 @@ def upsert_regime_history(data_dir: Path, new_rows: pl.DataFrame) -> None:
     p = regime_path(data_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
     new_dates = set(new_rows["date"].to_list())
-    old = load_regime_history(data_dir)
+    from app.risk_warning import history_version
+
+    new_rows = new_rows.with_columns(
+        pl.lit(history_version(data_dir)).alias("_st_history_version")
+    )
+    old = _stored_regime_history(data_dir)
     if old.is_empty():
         combined = new_rows
     else:

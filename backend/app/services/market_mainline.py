@@ -15,7 +15,6 @@ join 概念映射后 group_by, 峰值内存 <100MB。
 from __future__ import annotations
 
 import logging
-import time
 from datetime import date
 from pathlib import Path
 
@@ -72,33 +71,16 @@ def mainline_path(data_dir: Path) -> Path:
     return data_dir / MAINLINE_DIR / "part.parquet"
 
 
-_ST_SYMBOLS_CACHE: tuple[float, frozenset[str]] | None = None
+def load_risk_warning_symbols(data_dir: Path, day: date | None = None) -> frozenset[str]:
+    """Known ST events on one date; historical aggregation uses row dates."""
+    from app.risk_warning import attach_st_status, get_st_history
 
-
-def load_risk_warning_symbols(data_dir: Path) -> frozenset[str]:
-    """当前维表快照中名称含 ST 标记的 symbol 集合(大写), 供主线/情绪统计剔除。
-
-    判定与 indicators 涨跌停口径共用同一权威实现(price_limits.polars_is_risk_warning_name,
-    即名称含 "ST", 覆盖 ST/*ST/S*ST)。维表是快照无历史版本, 与概念成分同样的
-    回看限制。600s 进程内缓存(维表 snapshot 进程内不变)。
-    """
-    global _ST_SYMBOLS_CACHE
-    now = time.time()
-    if _ST_SYMBOLS_CACHE is not None and now - _ST_SYMBOLS_CACHE[0] < 600:
-        return _ST_SYMBOLS_CACHE[1]
-    from app.price_limits import polars_is_risk_warning_name
-
-    syms: frozenset[str] = frozenset()
-    inst_dir = data_dir / "instruments"
-    if inst_dir.exists():
-        try:
-            df = pl.read_parquet(parquet_glob(inst_dir)).select(["symbol", "name"])
-            st = df.filter(polars_is_risk_warning_name(pl.col("name")))
-            syms = frozenset(s.upper() for s in st["symbol"].to_list())
-        except Exception as e:
-            logger.warning("load risk-warning symbols failed: %s", e)
-    _ST_SYMBOLS_CACHE = (now, syms)
-    return syms
+    history = get_st_history(data_dir)
+    if history.is_empty():
+        return frozenset()
+    rows = history.select("symbol").unique().with_columns(pl.lit(day or cn_today()).alias("date"))
+    status = attach_st_status(rows, history)
+    return frozenset(status.filter(pl.col("is_st") == True)["symbol"].to_list())  # noqa: E712
 
 
 def load_mainline_history(data_dir: Path, kind: str = "concept") -> pl.DataFrame:
@@ -108,6 +90,11 @@ def load_mainline_history(data_dir: Path, kind: str = "concept") -> pl.DataFrame
         return pl.DataFrame()
     try:
         df = pl.read_parquet(p, glob=False)
+        from app.risk_warning import history_version
+
+        if "_st_history_version" not in df.columns:
+            return pl.DataFrame()
+        df = df.filter(pl.col("_st_history_version") == history_version(data_dir))
     except Exception as e:
         logger.warning("load_mainline_history failed: %s", e)
         return pl.DataFrame()
@@ -184,9 +171,10 @@ def compute_mainline_range(repo, data_dir: Path, start: date, end: date,
         except Exception:
             exclude_st = True
     if exclude_st:
-        st_syms = load_risk_warning_symbols(repo.store.data_dir)
-        if st_syms:
-            limit_rows = limit_rows.filter(~pl.col("_sym_up").is_in(sorted(st_syms)))
+        from app.risk_warning import attach_st_status, exclude_st_expr
+
+        limit_rows = attach_st_status(limit_rows, data_dir=data_dir)
+        limit_rows = limit_rows.filter(exclude_st_expr(limit_rows.columns))
 
     joined = limit_rows.join(map_df, on="_sym_up", how="inner")
     if joined.is_empty():
@@ -255,9 +243,17 @@ def compute_mainline_range(repo, data_dir: Path, start: date, end: date,
 def replace_mainline_range(data_dir: Path, start: date, end: date, kind: str, new_rows: pl.DataFrame) -> None:
     """历史修正按范围替换: 新结果为空时, 也要移除该范围旧主线。"""
     path = mainline_path(data_dir)
+    from app.risk_warning import history_version
+
+    if not new_rows.is_empty():
+        new_rows = new_rows.with_columns(
+            pl.lit(history_version(data_dir)).alias("_st_history_version")
+        )
     old = pl.read_parquet(path, glob=False) if path.exists() else pl.DataFrame()
     kept = old.filter(~((pl.col("kind") == kind) & pl.col("date").is_between(start, end))) if not old.is_empty() else old
-    combined = pl.concat([kept, new_rows], how="diagonal_relaxed").sort(["date", "kind", "rank"])
+    combined = pl.concat([kept, new_rows], how="diagonal_relaxed")
+    if {"date", "kind", "rank"}.issubset(combined.columns):
+        combined = combined.sort(["date", "kind", "rank"])
     atomic_write_parquet(combined, path)
 
 
@@ -267,6 +263,11 @@ def upsert_mainline_history(data_dir: Path, new_rows: pl.DataFrame) -> None:
         return
     p = mainline_path(data_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
+    from app.risk_warning import history_version
+
+    new_rows = new_rows.with_columns(
+        pl.lit(history_version(data_dir)).alias("_st_history_version")
+    )
     old = pl.read_parquet(p, glob=False) if p.exists() else pl.DataFrame()
     if old.is_empty():
         combined = new_rows

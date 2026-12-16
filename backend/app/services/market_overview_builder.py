@@ -319,6 +319,9 @@ def _dimension_rank(rows: list[dict], repo, kind: str, limit: int = 5, level: in
         if not changes:
             continue
         leader = max(stocks, key=_leader_sort_key)
+        top_stocks = sorted(
+            stocks, key=lambda s: _finite(s.get("amount")) or 0, reverse=True
+        )[:3]
         items.append({
             "name": name,
             "count": len(stocks),
@@ -327,6 +330,16 @@ def _dimension_rank(rows: list[dict], repo, kind: str, limit: int = 5, level: in
             "down_count": sum(1 for v in changes if v < 0),
             "amount": sum(_finite(s.get("amount")) or 0 for s in stocks),
             "source_field": group_source.get(name),
+            "top_stocks": [
+                {
+                    "symbol": s.get("symbol"),
+                    "name": s.get("name"),
+                    "change_pct": _finite(s.get("change_pct")),
+                    "amount": _finite(s.get("amount")),
+                    "turnover_rate": _finite(s.get("turnover_rate")),
+                }
+                for s in top_stocks
+            ],
             "leader": {
                 "symbol": leader.get("symbol"),
                 "name": leader.get("name"),
@@ -354,10 +367,88 @@ def _top_rows(rows: list[dict], key: str, descending: bool, limit: int = 8) -> l
             "change_pct": _finite(r.get("change_pct")),
             "amount": _finite(r.get("amount")),
             "turnover_rate": _finite(r.get("turnover_rate")),
+            "consecutive_limit_ups": _finite(r.get("consecutive_limit_ups")),
             "board": _board(str(r.get("symbol") or "")),
         }
         for r in filtered[:limit]
     ]
+
+
+def _build_dimension_labels(repo) -> dict[str, dict]:
+    """symbol(纯代码) -> {concept, industry} 标签, 与板块排名读取同源。"""
+    data_dir = repo.store.data_dir
+    store = ExtConfigStore(data_dir)
+    labels: dict[str, dict] = {}
+    for config in store.load_all():
+        for kind, key in (("concept", "concept"), ("industry", "industry")):
+            field = _dimension_field(config, kind)
+            if not field:
+                continue
+            for ext_row in _read_ext_rows(data_dir, config, field):
+                symbol = None
+                for key_value in _symbol_keys(ext_row, config):
+                    if key_value:
+                        symbol = key_value.split(".", 1)[0].upper()
+                        break
+                if not symbol:
+                    continue
+                values = _dimension_values(ext_row.get(field))
+                if not values:
+                    continue
+                if kind == "industry":
+                    values = [
+                        value.split("-")[1] if len(value.split("-")) > 1 else value
+                        for value in values
+                    ]
+                entry = labels.setdefault(symbol, {"concept": [], "industry": []})
+                for value in values:
+                    if value and value not in entry[key]:
+                        entry[key].append(value)
+    return labels
+
+
+_LIMIT_SEAL_DETAIL_CAP = 30
+_LADDER_MIN_BOARDS = 2
+
+
+def _limit_seal_detail(
+    rows: list[dict],
+    sealed_map: dict,
+    labels: dict,
+    *,
+    is_down: bool,
+) -> list[dict]:
+    signal_key = "signal_limit_down" if is_down else "signal_limit_up"
+    boards_key = "consecutive_limit_downs" if is_down else "consecutive_limit_ups"
+    out: list[dict] = []
+    for row in rows:
+        if not bool(row.get(signal_key)):
+            continue
+        if int(_finite(row.get(boards_key)) or 0) < _LADDER_MIN_BOARDS:
+            continue
+        symbol = str(row.get("symbol") or "")
+        info = sealed_map.get(symbol) or {}
+        volume_raw = info.get("vol")
+        volume = (
+            int(volume_raw)
+            if isinstance(volume_raw, (int, float)) and volume_raw == volume_raw
+            else None
+        )
+        close = _finite(row.get("close"))
+        sealed_amount = volume * 100 * close if volume is not None and close is not None else None
+        label = labels.get(symbol.split(".", 1)[0].upper(), {})
+        out.append({
+            "symbol": symbol,
+            "name": row.get("name") or "",
+            "sealed_amount": sealed_amount,
+            "concepts": list(label.get("concept", [])),
+            "industries": list(label.get("industry", [])),
+        })
+    out.sort(
+        key=lambda item: item["sealed_amount"] if item["sealed_amount"] is not None else -1,
+        reverse=True,
+    )
+    return out[:_LIMIT_SEAL_DETAIL_CAP]
 
 
 def _pct_band_rows(values: list[float]) -> list[dict]:
@@ -420,7 +511,9 @@ def build_market_overview(
             "breadth": {"total": 0, "up": 0, "down": 0, "flat": 0, "up_pct": 0, "down_pct": 0},
             "amount": {"total": 0, "avg": 0},
             "boards": [],
-            "limit": {"limit_up": 0, "broken": 0, "failed": 0, "limit_down": 0, "max_boards": 0, "tiers": []},
+            "limit": {"limit_up": 0, "broken": 0, "failed": 0, "limit_down": 0, "max_boards": 0,
+                      "tiers": [], "sealed_ready": False, "fake_up": 0, "fake_down": 0,
+                      "limit_up_stocks": [], "limit_down_stocks": []},
             "distribution": [],
             "trend": {"above_ma5": 0, "above_ma20": 0, "above_ma60": 0, "above_ma5_pct": 0, "above_ma20_pct": 0, "above_ma60_pct": 0, "new_high": 0, "new_low": 0},
             "activity": {"avg_turnover": 0, "high_turnover": 0, "high_vol_ratio": 0, "vol_ratio": 1},
@@ -430,6 +523,7 @@ def build_market_overview(
             "top_losers": [],
             "turnover_leaders": [],
             "active_leaders": [],
+            "limit_leaders": [],
             "concept_rank": {"leading": [], "lagging": []},
             "industry_rank": {"leading": [], "lagging": []},
         }
@@ -440,7 +534,8 @@ def build_market_overview(
     else:
         cols = [
             "symbol", "name", "close", "change_pct", "amount", "turnover_rate", "volume",
-            "vol_ratio_5d", "consecutive_limit_ups", "signal_limit_up", "signal_broken_limit_up", "signal_limit_down",
+            "vol_ratio_5d", "consecutive_limit_ups", "consecutive_limit_downs",
+            "signal_limit_up", "signal_broken_limit_up", "signal_limit_down",
             "ma5", "ma20", "ma60", "high_60d", "low_60d", "signal_n_day_high", "signal_n_day_low",
         ]
         df = df.select([c for c in cols if c in df.columns])
@@ -479,6 +574,8 @@ def build_market_overview(
     sealed_ready = False
     fake_up = 0
     fake_down = 0
+    up_map: dict = {}
+    down_map: dict = {}
     if depth_service:
         up_map = depth_service.get_sealed_map(as_of, is_down=False)
         down_map = depth_service.get_sealed_map(as_of, is_down=True)
@@ -490,6 +587,10 @@ def build_market_overview(
     if sealed_ready:
         limit_up = max(0, limit_up - fake_up)
         limit_down = max(0, limit_down - fake_down)
+
+    labels = _build_dimension_labels(repo)
+    limit_up_stocks = _limit_seal_detail(rows, up_map, labels, is_down=False)
+    limit_down_stocks = _limit_seal_detail(rows, down_map, labels, is_down=True)
 
     seal_rate = limit_up / (limit_up + broken) * 100 if (limit_up + broken) > 0 else 0
 
@@ -590,6 +691,10 @@ def build_market_overview(
     radar = emotion["radar"]
     emotion_score = emotion["score"]
     emotion_label = emotion["label"]
+    limit_leaders = _top_rows(
+        [row for row in rows if (_finite(row.get("consecutive_limit_ups")) or 0) >= 2],
+        "consecutive_limit_ups", True, limit=10,
+    )
 
     return _json_safe({
         "as_of": str(as_of),
@@ -609,7 +714,8 @@ def build_market_overview(
         },
         "amount": {"total": total_amount, "avg": avg_amount},
         "boards": boards,
-        "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down},
+        "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down,
+                  "limit_up_stocks": limit_up_stocks, "limit_down_stocks": limit_down_stocks},
         "distribution": _pct_band_rows(pct_values),
         "trend": {
             "above_ma5": above_ma5,
@@ -633,6 +739,7 @@ def build_market_overview(
         "top_losers": _top_rows(rows, "change_pct", False),
         "turnover_leaders": _top_rows(rows, "amount", True),
         "active_leaders": _top_rows(rows, "turnover_rate", True),
+        "limit_leaders": limit_leaders,
         "concept_rank": concept_rank,
         "industry_rank": industry_rank,
     })

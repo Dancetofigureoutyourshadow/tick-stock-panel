@@ -6,6 +6,7 @@ from datetime import date
 import polars as pl
 
 from app.services import market_mainline, preferences
+from tests.st_history_fixtures import write_st_events
 
 
 def _write_enriched(root, rows: list[dict]) -> None:
@@ -57,6 +58,7 @@ class TestComputeMainline:
                               ("S4.SH", 3, 4e8), ("S5.SH", 1, 1e8),
                               ("B1.SH", 2, 1e8), ("B2.SH", 0, 1e8)])
         _write_enriched(tmp_path, rows)
+        write_st_events(tmp_path, dict.fromkeys({r["symbol"] for r in rows}, False))
         mapping = {
             "S1.SH": ["X"], "S2.SH": ["X"], "S3.SH": ["X"],
             "S4.SH": ["X", "Y"], "S5.SH": [],
@@ -118,6 +120,7 @@ class TestComputeMainline:
         rows = _mk_rows(d1, [("S1.SH", 2, 5e8), ("S2.SH", 1, 1e8),
                              ("S3.SH", 1, 2e8), ("S4.SH", 3, 4e8)])
         _write_enriched(tmp_path, rows)
+        write_st_events(tmp_path, dict.fromkeys({r["symbol"] for r in rows}, False))
         _patch_map(
             monkeypatch,
             {"S1.SH": ["计算机-软件开发-垂直应用软件"],
@@ -185,7 +188,7 @@ class TestExcludeST:
         }).write_parquet(part)
 
     def _reset_cache(self, monkeypatch):
-        monkeypatch.setattr(market_mainline, "_ST_SYMBOLS_CACHE", None)
+        pass
 
     def test_load_risk_warning_symbols(self, tmp_path, monkeypatch):
         self._reset_cache(monkeypatch)
@@ -193,6 +196,7 @@ class TestExcludeST:
             "s1.SH": "*ST环保", "S2.SH": "ST万邦", "S3.SZ": "正常股",
             "s4.BJ": "S*ST京", "S5.SH": "斯太尔",  # 中文名含"斯"不含 ST 标记
         })
+        write_st_events(tmp_path, {"S1.SH": True, "S2.SH": True, "S3.SZ": False, "S4.BJ": True, "S5.SH": False})
         got = market_mainline.load_risk_warning_symbols(tmp_path)
         assert got == frozenset({"S1.SH", "S2.SH", "S4.BJ"})  # 大写归一
         # 缓存命中: 再次读取不重扫磁盘
@@ -208,6 +212,10 @@ class TestExcludeST:
         self._reset_cache(monkeypatch)
         self._write_instruments(tmp_path, {"S1.SH": "*ST一", "S2.SH": "正常一"})
         repo, d1, d2 = TestComputeMainline()._setup(tmp_path, monkeypatch)
+        write_st_events(tmp_path, {
+            "S1.SH": True,
+            **dict.fromkeys(["S2.SH", "S3.SH", "S4.SH", "S5.SH", "B1.SH", "B2.SH"], False),
+        })
         cfg = {"min_members": 4, "max_members": 600, "blacklist": []}
 
         out = market_mainline.compute_mainline_range(

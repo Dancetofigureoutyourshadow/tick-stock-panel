@@ -185,6 +185,9 @@ class TestRefreshPhaseLabels:
             {"days": 10, "height": 8, "first": 60, "ge2": 18, "promo": 0.3, "seal": 0.7, "state": "strong"},
         ]
         df = _series(specs)
+        from app.risk_warning import history_version
+
+        df = df.with_columns(pl.lit(history_version(tmp_path)).alias("_st_history_version"))
         regime_path(tmp_path).parent.mkdir(parents=True)
         df.write_parquet(regime_path(tmp_path))
         n = refresh_phase_labels(tmp_path)

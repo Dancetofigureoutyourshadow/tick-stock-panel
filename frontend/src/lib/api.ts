@@ -554,6 +554,14 @@ export interface OverviewDimensionRankItem {
     name?: string | null
     change_pct?: number | null
   } | null
+  /** 板块内成交额前三子标的 (复盘/子标的展示; 无扩展源时缺失) */
+  top_stocks?: {
+    symbol?: string | null
+    name?: string | null
+    change_pct?: number | null
+    amount?: number | null
+    turnover_rate?: number | null
+  }[]
 }
 
 export interface OverviewMarket {

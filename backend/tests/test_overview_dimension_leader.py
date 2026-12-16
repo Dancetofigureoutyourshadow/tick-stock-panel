@@ -5,7 +5,7 @@ import json
 
 import polars as pl
 
-from app.services.market_overview_builder import _dimension_rank
+from app.services.market_overview_builder import _dimension_rank, _limit_seal_detail
 
 
 def _fake_repo(tmp_path):
@@ -53,6 +53,9 @@ def test_flat_stock_can_be_leader_of_a_falling_concept(tmp_path):
     leader = items["人工智能"]["leader"]
     assert leader["name"] == "平盘"
     assert leader["change_pct"] == 0.0
+    assert [stock["symbol"] for stock in items["人工智能"]["top_stocks"]] == [
+        "000003.SZ", "000002.SZ", "000001.SZ",
+    ]
 
 
 def test_leader_falls_back_to_none_pct_last(tmp_path):
@@ -87,3 +90,36 @@ def test_leader_still_picks_max_when_all_positive(tmp_path):
 
     items = {item["name"]: item for item in result["leading"]}
     assert items["光伏"]["leader"]["name"] == "涨多"
+
+
+def test_limit_seal_detail_keeps_only_multiboard_and_sorts_by_amount():
+    rows = [
+        {
+            "symbol": "000001.SZ", "name": "二板甲", "close": 10.0,
+            "consecutive_limit_ups": 2, "signal_limit_up": True,
+        },
+        {
+            "symbol": "000002.SZ", "name": "首板乙", "close": 10.0,
+            "consecutive_limit_ups": 1, "signal_limit_up": True,
+        },
+        {
+            "symbol": "000003.SZ", "name": "三板丙", "close": 20.0,
+            "consecutive_limit_ups": 3, "signal_limit_up": True,
+        },
+    ]
+    sealed = {
+        "000001.SZ": {"vol": 1000},
+        "000002.SZ": {"vol": 10000},
+        "000003.SZ": {"vol": 200},
+    }
+    labels = {
+        "000001": {"concept": ["算力"], "industry": ["软件开发"]},
+        "000003": {"concept": ["芯片"], "industry": ["半导体"]},
+    }
+
+    result = _limit_seal_detail(rows, sealed, labels, is_down=False)
+
+    assert [item["symbol"] for item in result] == ["000001.SZ", "000003.SZ"]
+    assert result[0]["sealed_amount"] == 1000000.0
+    assert result[0]["concepts"] == ["算力"]
+    assert result[1]["sealed_amount"] == 400000.0

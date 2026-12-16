@@ -153,12 +153,14 @@ def test_run_regime_batch_excludes_st(tmp_path, monkeypatch):
     宽度类指标(涨跌家数)同样只统计非 ST 标的 — 同一 df 统一过滤。
     关闭开关(preferences)后恢复全市场口径。
     """
-    from app.services import market_mainline, preferences
+    from app.services import preferences
 
     instruments = tmp_path / "instruments" / "part.parquet"
     instruments.parent.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({"symbol": ["A", "B"], "name": ["*ST甲", "正常乙"]}).write_parquet(instruments)
-    monkeypatch.setattr(market_mainline, "_ST_SYMBOLS_CACHE", None)
+    from tests.st_history_fixtures import write_st_events
+
+    write_st_events(tmp_path, {"A": True, "B": False, "C": False, "D": False})
     monkeypatch.setattr(preferences, "get_sentiment_exclude_st", lambda: True)
     monkeypatch.setattr(regime_builder, "_load_index_pct", lambda *a, **k: {})
 
@@ -186,7 +188,7 @@ def test_run_regime_batch_excludes_st(tmp_path, monkeypatch):
 
 def test_run_regime_batch_aggregates_fallback_per_batch(tmp_path, monkeypatch):
     """回归 #241: fallback 不得保留所有批次的个股明细后再统一聚合。"""
-    from app.services import market_mainline, preferences
+    from app.services import preferences
 
     target_dates = [date(2026, 1, day) for day in range(2, 6)]
     enriched_dir = tmp_path / "kline_daily_enriched"
@@ -233,7 +235,9 @@ def test_run_regime_batch_aggregates_fallback_per_batch(tmp_path, monkeypatch):
     monkeypatch.setattr(preferences, "get_regime_batch_days", lambda: 2)
     monkeypatch.setattr(preferences, "get_regime_warmup_days", lambda: 40)
     monkeypatch.setattr(preferences, "get_sentiment_exclude_st", lambda: True)
-    monkeypatch.setattr(market_mainline, "load_risk_warning_symbols", lambda *a, **k: {"A"})
+    from tests.st_history_fixtures import write_st_events
+
+    write_st_events(tmp_path, {"A": True, "B": False})
     monkeypatch.setattr(regime_builder, "_load_index_pct", lambda *a, **k: {})
     monkeypatch.setattr(
         regime_builder,

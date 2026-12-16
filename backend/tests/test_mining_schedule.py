@@ -11,6 +11,7 @@ import pytest
 from app.jobs import daily_pipeline
 from app.services import mining_schedule, preferences
 from app.services.mining_jobs import MiningRunStore
+from app.services.regime_builder import upsert_regime_history
 
 
 class FakeRepo:
@@ -90,12 +91,10 @@ def _write_prerequisites(data_dir: Path, latest: date, *, days: int) -> None:
         partition = enriched / f"date={day.isoformat()}"
         partition.mkdir(parents=True, exist_ok=True)
         (partition / "part.parquet").write_bytes(b"enriched")
-    regime = data_dir / "regime_history" / "part.parquet"
-    regime.parent.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame({
+    upsert_regime_history(data_dir, pl.DataFrame({
         "date": sorted(trading_dates),
         "state": ["range"] * len(trading_dates),
-    }).write_parquet(regime)
+    }))
 
 
 def test_beijing_date_and_iso_week_use_china_timezone():

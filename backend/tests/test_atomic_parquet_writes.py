@@ -249,14 +249,20 @@ def test_regime_upsert_interrupted_keeps_history(tmp_path: Path, crash) -> None:
     crash.armed = False
     regime_builder.upsert_regime_history(tmp_path, _regime([date(2026, 3, 3)]))
     assert pl.read_parquet(target)["date"].to_list() == [date(2026, 3, 2), date(2026, 3, 3)]
+    assert regime_builder.load_regime_history(tmp_path)["date"].to_list() == [date(2026, 3, 3)]
+    assert regime_builder.refresh_phase_labels(tmp_path) == 1
+    assert pl.read_parquet(target)["_st_history_version"].null_count() == 1
     assert _no_tmp_left(target)
 
 
 def test_regime_phase_relabel_interrupted_keeps_history(tmp_path: Path, crash, monkeypatch) -> None:
+    from app.risk_warning import history_version
     from app.services import market_phase
 
     target = regime_builder.regime_path(tmp_path)
-    old = _regime([date(2026, 3, 2), date(2026, 3, 3)])
+    old = _regime([date(2026, 3, 2), date(2026, 3, 3)]).with_columns(
+        pl.lit(history_version(tmp_path)).alias("_st_history_version")
+    )
     _seed(old, target)
     monkeypatch.setattr(
         market_phase, "classify_phase_series",

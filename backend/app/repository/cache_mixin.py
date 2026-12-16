@@ -118,6 +118,16 @@ class CacheMixin:
         )
         self._warmup_thread.start()
 
+    def wait_enriched_warmup(self, timeout_s: float = 90.0) -> bool:
+        thread = self._warmup_thread
+        if thread is None or not thread.is_alive():
+            return True
+        thread.join(timeout_s)
+        return not thread.is_alive()
+
+    def has_enriched_cache_for(self, target: date) -> bool:
+        return self._enriched_cache is not None and self._enriched_cache_date == target
+
     def _notify_refresh_done(self) -> None:
         callback = self._on_refresh_done
         if callback is None:

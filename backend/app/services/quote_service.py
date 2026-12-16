@@ -297,6 +297,19 @@ def _monitor_name_map(repo) -> dict[str, str]:
     return {s: n for s, n in repo.get_name_map().items() if n}
 
 
+def _same_stock_snapshot(daily: pl.DataFrame, cached: pl.DataFrame) -> bool:
+    if daily.is_empty() or daily.height != cached.height:
+        return False
+    common = ("symbol", "date", "open", "volume", "amount", "quote_ts")
+    prices = ("high", "low", "close")
+    if not set((*common, *prices)).issubset(daily.columns):
+        return False
+    if not set((*common, "raw_high", "raw_low", "raw_close")).issubset(cached.columns):
+        return False
+    previous = cached.select(*common, *(pl.col(f"raw_{name}").alias(name) for name in prices))
+    return daily.select(*common, *prices).sort("symbol").equals(previous.sort("symbol"), null_equal=False)
+
+
 class QuoteService:
     """全局实时行情服务 — 单例。"""
 
@@ -2407,6 +2420,13 @@ class QuoteService:
                 if enriched_today.is_empty():
                     logger.warning("增量计算结果为空, 回退到全量计算")
                     use_incremental = False
+
+            if (
+                asset_type == "stock" and not use_incremental and prev_date == today
+                and _same_stock_snapshot(daily_df, prev_enriched)
+            ):
+                logger.info("enriched 复用 warmup 结果: %d 只, %s", len(prev_enriched), prev_date)
+                return
 
             # ---- 全量回退路径 ----
             if not use_incremental:

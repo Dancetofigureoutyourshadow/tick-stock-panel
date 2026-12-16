@@ -1,5 +1,5 @@
 name: baostock_source
-version: 1.0.1
+version: 1.0.2
 plugin_api_version: 1
 display_name: baostock 历史财务与估值
 author: 本地数据源扩展
@@ -8,7 +8,7 @@ entry: provider:Provider
 check: provider:availability
 requires_app: '>=0.3.24'
 requires_python: '>=3.11'
-requires: [polars, baostock]
+requires: [polars, 'baostock>=0.9.4,<0.10']
 platforms: [any]
 datasets: [financial]
 homepage: https://www.baostock.com/
@@ -23,4 +23,4 @@ usage_notes:
   - 估值字段(query_history_k_data_plus 的 peTTM/pbMRQ/pcfNcfTTM)为日频, 与日线同时返回, 天然 PIT。
   - PE/PB 与聚宽 pb_ratio/pe_ratio 在 2020-06-15 抽样零差异; PCF 现金流口径不同, 补数时需标注来源。
   - 财务季度数据 query_profit_data/query_cash_flow_data/query_balance_data 带 pubDate(公告日), 可用于 PIT 对齐。
-install_hint: 需要 backend venv 已安装 baostock(pip install baostock); 本插件只读网络数据, 不写用户账户信息。
+install_hint: '在项目根目录执行 uv pip install --python backend/.venv/bin/python -r plugins/finance/baostock-source/requirements.txt，再导入 ZIP。'

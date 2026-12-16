@@ -27,7 +27,7 @@ def availability() -> tuple[bool, str]:
     try:
         import baostock  # noqa: F401
     except ImportError:
-        return False, "未安装 baostock，请在 backend venv 执行 pip install baostock"
+        return False, "baostock 无法导入，请按插件说明使用 requirements.txt 安装到后端虚拟环境"
     return True, "baostock 已就绪；免费无需账号，支持 2005 起历史估值与财务"
 
 

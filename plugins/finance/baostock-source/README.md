@@ -7,10 +7,14 @@
 2020 重叠期实测：PE/PB 与聚宽因子库零差异；PCF 现金流口径不同需单独标注。
 
 ## 安装
+在项目根目录执行：
+
 ```bash
-cd backend && ./.venv/bin/python -m pip install baostock
+uv pip install --python backend/.venv/bin/python -r plugins/finance/baostock-source/requirements.txt
+backend/.venv/bin/python plugins/finance/baostock-source/build_package.py generated/baostock-source-1.0.2.zip
 ```
-然后在数据源管理页安装本插件 zip。
+在「设置 → 导入与备份」导入 ZIP。已有旧版本时，重启后端以应用升级。
+依赖清单位于 ZIP 根目录，迁移或重建后端虚拟环境后应重新安装。
 
 ## 接口
 - `fetch_valuations(symbols, start, end)` → 日频估值 DataFrame（symbol/date/pe_ttm/pb_mrq/pcf_ncf_ttm）

@@ -52,25 +52,25 @@ const EXT_TABLES: ExtFilterTableSchema[] = [
 
 const SAMPLE_ROWS = [
   {
-    symbol: '300750.SZ', name: '宁德时代', close: 200, change_pct: 0.042,
+    symbol: '300750.SZ', is_st: false, is_delisted: false, name: '宁德时代', close: 200, change_pct: 0.042,
     turnover_rate: 5.5, amount: 12e8, float_shares: 2e9, total_shares: 4e9,
     vol_ratio_5d: 1.8, rsi_14: 65, consecutive_limit_ups: 0, score: 0.9,
     ext_tdxrq__rank: 15, ext_gn_ths__所属概念: '锂电池;AI储能',
   },
   {
-    symbol: '000001.SZ', name: '平安银行', close: 10, change_pct: 0.012,
+    symbol: '000001.SZ', is_st: false, is_delisted: false, name: '平安银行', close: 10, change_pct: 0.012,
     turnover_rate: 1.2, amount: 3e8, float_shares: 10e9, total_shares: 19e9,
     vol_ratio_5d: 0.9, rsi_14: 45, consecutive_limit_ups: 0, score: 0.5,
     ext_tdxrq__rank: 150, ext_gn_ths__所属概念: '银行;跨境支付',
   },
   {
-    symbol: '600000.SH', name: 'ST示例', close: 8, change_pct: -0.02,
+    symbol: '600000.SH', is_st: true, is_delisted: false, name: 'ST示例', close: 8, change_pct: -0.02,
     turnover_rate: 2.0, amount: 1e8, float_shares: 5e9, total_shares: 5e9,
     vol_ratio_5d: 1.1, rsi_14: 30, consecutive_limit_ups: 2, score: 0.3,
     ext_tdxrq__rank: null, ext_gn_ths__所属概念: null,
   },
   {
-    symbol: '688001.SH', name: '未上榜票', close: 50, change_pct: 0.06,
+    symbol: '688001.SH', is_st: false, is_delisted: false, name: '未上榜票', close: 50, change_pct: 0.06,
     turnover_rate: 8.0, amount: 6e8, float_shares: 1e8, total_shares: 2e8,
     vol_ratio_5d: 2.5, rsi_14: 72, consecutive_limit_ups: 1, score: 0.7,
     // 缺失 ext_tdxrq__rank (undefined)

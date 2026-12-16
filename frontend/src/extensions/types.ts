@@ -51,6 +51,11 @@ export interface FrontendSlotContextMap {
   }
   /** 设置→系统「界面」区尾部 — 扩展注册系统级开关行 (样式与核心 ToggleRow 同款) */
   'settings.system.section': Record<string, never>
+  /** 数据页数据画像卡片区域；扩展卡片与内置 StatCard 同网格排版。 */
+  'data.cards': {
+    disabled: boolean
+    onStarted: (jobId: string) => void
+  }
   /** 个股详情顶部标签，选中时在主内容区挂载组件 */
   'stock-preview.tabs': StockPreviewTabContext
   'stock-preview.side-panels': StockPreviewSidePanelContext

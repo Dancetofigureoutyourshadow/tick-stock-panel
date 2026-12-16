@@ -1,4 +1,4 @@
-"""Exercise all seven workbench data routes through a real v1 ZIP across process restarts."""
+"""Exercise the seven routes declared by a v1 ZIP across process restarts."""
 
 import io
 import json
@@ -103,8 +103,12 @@ def _verify(client, release, day):
 
     samples = _sample(release, day)
     capabilities = _json(client.get("/api/settings/capability-matrix"))["capabilities"]
-    assert {c["id"] for c in capabilities} == samples.keys()
-    assert all(c["usable"] and c["effective"] == NAME for c in capabilities)
+    by_id = {cap["id"]: cap for cap in capabilities}
+    assert by_id.keys() == samples.keys() | {"st_history"}
+    assert all(by_id[key]["usable"] and by_id[key]["effective"] == NAME for key in samples)
+    assert by_id["st_history"]["effective"] == NAME
+    assert not by_id["st_history"]["usable"]
+    assert all(source["name"] != NAME for source in by_id["st_history"]["candidates"])
     routes = resolve_capability_sources()
     assert {row["id"]: row["source"] for row in routes if row["usable"]} == dict.fromkeys(
         samples, NAME

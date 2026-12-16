@@ -574,6 +574,11 @@ def set_backtest_worker_rss_limit_gib(gib: int) -> int:
     return gib
 
 
+def get_st_data_provider() -> str:
+    """ST history is plugin-only; an unavailable route stays unavailable."""
+    return str(load().get("st_data_provider") or "cninfo_st").lower()
+
+
 def _allowed_data_providers() -> set[str]:
     try:
         from app.data_providers import custom as custom_sources

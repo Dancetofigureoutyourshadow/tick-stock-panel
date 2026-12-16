@@ -27,6 +27,7 @@ vi.mock('@/lib/api', () => ({ api: {
 } }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
 vi.mock('@/components/EndpointTestDialog', () => ({ EndpointTestDialog: () => null }))
+vi.mock('@/extensions/ExtensionSlot', () => ({ ExtensionSlot: () => null }))
 
 let host: HTMLDivElement
 let root: Root

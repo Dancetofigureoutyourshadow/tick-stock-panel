@@ -1,3 +1,4 @@
+import { isKnownOrdinarySecurity } from '@/lib/security-status'
 import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -1264,9 +1265,9 @@ export function Watchlist() {
         return board != null && boardFilter.has(board)
       })
     }
-    // 排除 ST: 按简称判定 (ST/*ST/S*ST 均含 "ST"); 非股票名称不含该标记, 天然不受影响
+    // 排除 ST: 只接受后端按插件历史确认的普通状态
     if (excludeST) {
-      result = result.filter(r => !((r.rt_name ?? r.name ?? '').toUpperCase().includes('ST')))
+      result = result.filter(isKnownOrdinarySecurity)
     }
     // 数值/文本筛选
     const activeFilters = Object.entries(filters).filter(([, v]) => v.min || v.max || v.text)

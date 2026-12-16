@@ -50,7 +50,7 @@ def test_scalar_polars_numpy_compatibility_on_both_historical_boundaries():
         .to_numpy()
         .reshape(expected.shape)
     )
-    for actual in (scalar, vector, limits.numpy_price_limit_matrix(dates, symbols, names)):
+    for actual in (scalar, vector, limits.numpy_price_limit_matrix(dates, symbols, names, is_st=np.ones(expected.shape))):
         np.testing.assert_allclose(actual, expected)
 
 
@@ -72,7 +72,7 @@ def test_legacy_rounding_and_validity_mask_stay_aligned():
         [date(2025, 1, 3)],
         ["600001.SH", "300001.SZ"],
         ["a", "b"],
-        valid=np.array([[True, False]]),
+        valid=np.array([[True, False]]), is_st=np.zeros((1, 2)),
     )
     assert result is target
     assert result[0, 0] == pytest.approx(0.10)

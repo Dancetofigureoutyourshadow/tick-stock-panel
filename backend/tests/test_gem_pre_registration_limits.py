@@ -11,10 +11,8 @@ from datetime import date
 import numpy as np
 import polars as pl
 import pytest
-
 from app.price_limits import (
     numpy_price_limit_matrix,
-    polars_is_risk_warning_name,
     polars_price_limit_pct,
     price_limit_pct,
 )
@@ -48,9 +46,8 @@ def test_polars_and_numpy_gem_limit_before_registration():
         "date": [value for value in dates for _ in symbols],
         "symbol": symbols * len(dates),
         "name": names * len(dates),
+        "is_st": [False, True, False, False] * len(dates),
     }).with_columns(
-        polars_is_risk_warning_name(pl.col("name")).alias("is_st")
-    ).with_columns(
         polars_price_limit_pct(pl.col("symbol"), pl.col("date"), pl.col("is_st")).alias("pct")
     )
     expected = np.array([
@@ -59,7 +56,7 @@ def test_polars_and_numpy_gem_limit_before_registration():
     ])
     polars_values = panel["pct"].to_numpy().reshape(len(dates), len(symbols))
     np.testing.assert_allclose(polars_values, expected)
-    np.testing.assert_allclose(numpy_price_limit_matrix(dates, symbols, names), expected, rtol=1e-6)
+    np.testing.assert_allclose(numpy_price_limit_matrix(dates, symbols, names, is_st=np.tile([0, 1, 0, 0], (2, 1))), expected, rtol=1e-6)
 
 
 def test_backtest_lock_matrix_marks_pre_registration_gem_ten_percent_limit_up():
@@ -71,7 +68,7 @@ def test_backtest_lock_matrix_marks_pre_registration_gem_ten_percent_limit_up():
     nan = np.array([np.nan])
     up, down = _limit_lock_matrices(
         close, close.copy(), seen, dates, ["300750.SZ"], ["宁德时代"],
-        {"limit_up": nan, "limit_down": nan, "as_of": np.zeros(1, dtype=np.int32)},
+        {"limit_up": nan, "limit_down": nan, "as_of": np.zeros(1, dtype=np.int32)}, is_st=np.zeros(close.shape),
     )
     assert up[1, 0] == 1
     assert down[1, 0] == 0
@@ -80,7 +77,9 @@ def test_backtest_lock_matrix_marks_pre_registration_gem_ten_percent_limit_up():
 def test_upgrade_does_not_reuse_pre_reform_matrix_cache(tmp_path, monkeypatch):
     from app import price_limits
     from app.backtest import matrix
+    from tests.st_history_fixtures import write_st_events
 
+    write_st_events(tmp_path, {"300750.SZ": False})
     root = tmp_path / "market"
     dates = [date(2020, 8, 20), BEFORE]
     for day, close in zip(dates, [10.0, 11.0], strict=True):

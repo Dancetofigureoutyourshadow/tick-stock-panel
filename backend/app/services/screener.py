@@ -19,6 +19,7 @@ import polars as pl
 
 from app.parquet import parquet_glob, scan_enriched_parquet
 from app.repository import KlineRepository
+from app.risk_warning import repo_st_history
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | Non
 
 
 # ── 进程级历史数据缓存 (避免 run_all 每次重新扫描 parquet + 计算指标) ──
-_history_cache: dict[tuple[str, date, int, bool], tuple[float, pl.DataFrame]] = {}
+_history_cache: dict[tuple[str, date, int, bool, tuple], tuple[float, pl.DataFrame]] = {}
 _HISTORY_CACHE_TTL = 120.0  # 秒
 
 # load_prior_consecutive 最多回看多少个已存在的日分区 (缺列时继续往前找的上限)
@@ -158,6 +159,14 @@ class ScreenerService:
             assert_usable(root, self.asset_type, end=end, enriched_only=enriched_only)
 
     def _load_enriched_for_date(self, target_date: date) -> pl.DataFrame:
+        from app.risk_warning import attach_repo_st_status
+
+        frame = self._load_enriched_for_date_raw(target_date)
+        if not frame.is_empty():
+            frame = frame.with_columns(pl.lit(self.asset_type).alias("asset_type"))
+        return attach_repo_st_status(frame, self.repo)
+
+    def _load_enriched_for_date_raw(self, target_date: date) -> pl.DataFrame:
         """从 enriched parquet 读取指定日期的基础数据并即时计算完整指标+信号。
 
         enriched parquet 仅存 14 列。读取后需要即时计算 ma/ema/macd/kdj/rsi/boll/momentum/signal 等列。
@@ -311,6 +320,7 @@ class ScreenerService:
                 df_full,
                 instruments,
                 historical_shares=self.repo.get_historical_shares(),
+                st_history=repo_st_history(self.repo),
             )
 
         # 只保留目标日期
@@ -343,7 +353,11 @@ class ScreenerService:
                 return cached
 
         # 优先级 2: 进程级 history_cache (之前的 TTL 缓存)
-        cache_key = (self.asset_type, target_date, lookback_days, include_target)
+        from app.risk_warning import attach_repo_st_status, history_signature
+
+        root = getattr(getattr(self.repo, "store", None), "data_dir", None)
+        signature = history_signature(root) if root is not None else ()
+        cache_key = (self.asset_type, target_date, lookback_days, include_target, signature)
         now = time.monotonic()
         ttl_cached = _history_cache.get(cache_key)
         if ttl_cached is not None:
@@ -395,6 +409,7 @@ class ScreenerService:
                 df_full,
                 instruments,
                 historical_shares=self.repo.get_historical_shares(),
+                st_history=repo_st_history(self.repo),
             )
 
         if instruments is not None and not instruments.is_empty():
@@ -417,6 +432,11 @@ class ScreenerService:
             df_full = df_full.filter(in_window)
 
         df_full = df_full.sort(["symbol", "date"])
+        if not df_full.is_empty():
+            df_full = attach_repo_st_status(
+                df_full.with_columns(pl.lit(self.asset_type).alias("asset_type")),
+                self.repo,
+            )
 
         elapsed = (time.perf_counter() - t0) * 1000
         logger.info("_load_enriched_history(%s, %d): computed in %.1fms, %d rows",

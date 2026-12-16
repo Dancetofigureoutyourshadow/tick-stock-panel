@@ -12,6 +12,9 @@ from app.tickflow.repository import DataStore, KlineRepository
 
 
 def _repo(tmp_path) -> KlineRepository:
+    from tests.st_history_fixtures import write_st_events
+
+    write_st_events(tmp_path, {"600000.SH": False, "000001.SZ": False})
     repo = KlineRepository(DataStore(tmp_path))
     repo._instruments_cache = pl.DataFrame({
         "symbol": ["600000.SH", "000001.SZ"],

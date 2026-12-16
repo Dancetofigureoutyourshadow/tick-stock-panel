@@ -26,7 +26,8 @@ describe('价格按资产类型保留交易精度', () => {
     expect(getLimitPrices(0.755, { rate: 0.1, limit_up: null, limit_down: null, source: 'rule' }, 'etf')).toMatchObject({ limitUp: 0.831, limitDown: 0.680 })
     expect(getLimitPrices(1.235, { rate: 0.2, limit_up: null, limit_down: null, source: 'rule' }, 'etf')).toMatchObject({ limitUp: 1.482, limitDown: 0.988 })
     expect(getLimitPrices(0.752, { rate: 0.1, limit_up: 0.828, limit_down: 0.678, source: 'instrument' }, 'etf')).toMatchObject({ limitUp: 0.828, limitDown: 0.678 })
-    expect(getLimitPrices(10.01)).toMatchObject({ limitUp: 11.01, limitDown: 9.01 })
+    expect(getLimitPrices(10.01)).toBeUndefined()
+    expect(getLimitPrices(10.01, { rate: 0.1, limit_up: null, limit_down: null, source: 'rule' })).toMatchObject({ limitUp: 11.01, limitDown: 9.01 })
   })
 })
 

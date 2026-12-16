@@ -38,14 +38,15 @@ from app.price_limits import (
     no_limit_window_days,
     no_limit_window_margin_days,
     parse_listing_date,
-    polars_is_risk_warning_name,
     polars_limit_price,
     polars_price_limit_pct,
 )
+from app.risk_warning import attach_st_status
 from app.share_capital import (
     apply_historical_float_shares,
     apply_historical_total_shares,
     load_share_history,
+    load_st_history,
 )
 
 logger = logging.getLogger(__name__)
@@ -729,6 +730,7 @@ def compute_limit_signals(
     instruments: pl.DataFrame,
     needed: set[str] | None = None,
     historical_shares: pl.DataFrame | None = None,
+    st_history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """计算涨跌停判定价与连板状态 (信号布尔列由自定义信号定义注入)。
 
@@ -761,7 +763,7 @@ def compute_limit_signals(
         want & {"limit_up_price", "limit_down_price", "consecutive_limit_ups", "consecutive_limit_downs"}
     ) or needed_limit_signals
 
-    # 从 instruments 取 ST 标记、流通股本(换手率用)以及最新日涨跌停价
+    # 从 instruments 取流通股本(换手率用)以及最新日涨跌停价
     inst_cols = ["symbol"]
     instrument_needs = set()
     if need_price_limits:
@@ -783,17 +785,6 @@ def compute_limit_signals(
             pl.col("as_of").cast(pl.Date, strict=False).alias("_instrument_as_of")
         )
     inst_subset = instruments.select(inst_cols).unique(subset=["symbol"])
-
-    if need_price_limits and "name" in instruments.columns:
-        st_flag = (
-            instruments
-            .select(
-                "symbol",
-                polars_is_risk_warning_name(pl.col("name")).alias("_is_st"),
-            )
-            .unique(subset=["symbol"])
-        )
-        inst_subset = inst_subset.join(st_flag, on="symbol", how="left")
 
     if need_price_limits:
         inst_subset = _attach_no_limit_window(inst_subset)
@@ -841,9 +832,9 @@ def compute_limit_signals(
         .alias("_prev_raw_close")
     )
 
-    is_risk_warning = pl.col("_is_st") if "_is_st" in df.columns else pl.lit(False)
+    df = attach_st_status(df, st_history, instruments=instruments)
     df = df.with_columns(
-        polars_price_limit_pct(pl.col("symbol"), pl.col("date"), is_risk_warning)
+        polars_price_limit_pct(pl.col("symbol"), pl.col("date"), pl.col("is_st"))
         .alias("_limit_pct")
     )
 
@@ -913,7 +904,8 @@ def compute_limit_signals(
         )
         no_price_limit = no_price_limit | window_no_limit.fill_null(False)
     df = df.with_columns(
-        no_price_limit.fill_null(False).alias("_no_price_limit")
+        no_price_limit.fill_null(False).alias("_no_price_limit"),
+        no_price_limit.fill_null(False).alias("no_price_limit"),
     )
     if need_price_limits:
         # 涨跌停判定价 (含 0.005 交易所容差): raw_close >= limit_up_price 即涨停。
@@ -1000,6 +992,8 @@ def compute_limit_signals(
                "_is_limit_up", "_is_limit_down"]
     if "_is_st" in df.columns:
         cleanup.append("_is_st")
+    if "_legacy_is_st" in df.columns:
+        cleanup.append("_legacy_is_st")
     # 清理 join 产生的重复列
     for c in df.columns:
         if c.endswith("_inst"):
@@ -1021,10 +1015,32 @@ def compute_limit_signals(
     return df
 
 
+def _attach_total_shares(
+    df: pl.DataFrame,
+    instruments: pl.DataFrame | None,
+    historical_shares: pl.DataFrame | None,
+) -> pl.DataFrame:
+    """保留已落盘的历史股本，缺失时沿用维表降级，再按公告日解析事件。"""
+    if instruments is not None and {"symbol", "total_shares"} <= set(instruments.columns):
+        snapshot = instruments.select(
+            "symbol", pl.col("total_shares").alias("_snapshot_total_shares"),
+        ).unique(subset=["symbol"])
+        df = df.join(snapshot, on="symbol", how="left")
+        total = (
+            pl.coalesce("total_shares", "_snapshot_total_shares")
+            if "total_shares" in df.columns else pl.col("_snapshot_total_shares")
+        )
+        df = df.with_columns(total.alias("total_shares")).drop("_snapshot_total_shares")
+    if "total_shares" in df.columns:
+        df = apply_historical_total_shares(df, historical_shares, today=cn_today())
+    return df
+
+
 def compute_all(
     df: pl.DataFrame,
     instruments: pl.DataFrame | None = None,
     historical_shares: pl.DataFrame | None = None,
+    st_history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """从 OHLCV 计算全套指标 + 信号。一站式调用。
 
@@ -1033,21 +1049,12 @@ def compute_all(
     df = compute_indicators(df)
     df = compute_signals(df)
     if instruments is not None and not instruments.is_empty():
-        df = compute_limit_signals(df, instruments, historical_shares=historical_shares)
+        df = compute_limit_signals(df, instruments, historical_shares=historical_shares, st_history=st_history)
 
     # 总股本历史列：先取 instruments 快照作为当日基线，再按公告日 asof 解析历史值。
     # 落盘后回测矩阵从 parquet 读该列 → 策略 market.field("total_shares") 得到按日 PIT 股本，
     # 消除用当前快照算历史市值的未来函数。无历史事件的股票/日期降级到快照值。
-    if historical_shares is not None and not historical_shares.is_empty():
-        snapshot_total = (
-            instruments.select("symbol", "total_shares")
-            if instruments is not None and "total_shares" in (instruments.columns if instruments is not None else [])
-            else None
-        )
-        if snapshot_total is not None and "total_shares" not in df.columns:
-            df = df.join(snapshot_total.unique(subset=["symbol"]), on="symbol", how="left")
-        if "total_shares" in df.columns:
-            df = apply_historical_total_shares(df, historical_shares, today=cn_today())
+    df = _attach_total_shares(df, instruments, historical_shares)
 
     # 清理 NaN / Inf
     float_cols = [c for c in df.columns if df[c].dtype.is_float()]
@@ -1072,6 +1079,7 @@ def compute_enriched(
     factors: pl.DataFrame | None = None,
     instruments: pl.DataFrame | None = None,
     historical_shares: pl.DataFrame | None = None,
+    st_history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """对原始日 K 应用前复权 + 全量计算指标 + 信号, 产出完整 enriched (含全部指标列)。
 
@@ -1105,6 +1113,7 @@ def compute_enriched(
     # 全量计算指标 + 信号
     df = compute_all(
         df,
+        st_history=st_history,
         instruments=instruments,
         historical_shares=historical_shares,
     )
@@ -1456,6 +1465,7 @@ def compute_enriched_history_window(
     sym_batch: int | None = None,
     *,
     include_instrument_metadata: bool = False,
+    st_history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """按 symbol 分批执行历史窗口计算: 指标 → 偏离列 → 信号 → 涨跌停。
 
@@ -1483,7 +1493,12 @@ def compute_enriched_history_window(
                 if historical_shares is not None and not historical_shares.is_empty()
                 else historical_shares
             )
-            part = compute_limit_signals(part, inst_batch, historical_shares=shares_batch)
+            st_batch = (
+                st_history.filter(pl.col("symbol").is_in(batch))
+                if st_history is not None and not st_history.is_empty()
+                else st_history
+            )
+            part = compute_limit_signals(part, inst_batch, historical_shares=shares_batch, st_history=st_batch)
             if include_instrument_metadata:
                 inst_cols = [c for c in ("name", "total_shares", "float_shares")
                              if c in inst_batch.columns and c not in part.columns]
@@ -1492,6 +1507,7 @@ def compute_enriched_history_window(
                         inst_batch.select("symbol", *inst_cols).unique(subset=["symbol"]),
                         on="symbol", how="left",
                     )
+            part = _attach_total_shares(part, inst_batch, shares_batch)
         # 连续、互不重叠的已排序 symbol 批次, 拼接后天然有序。
         parts.append(part.sort(["symbol", "date"]))
     return parts[0] if len(parts) == 1 else pl.concat(parts, how="diagonal_relaxed", rechunk=False)
@@ -1503,6 +1519,7 @@ def _compute_storage_batches(
     factors: pl.DataFrame,
     instruments: pl.DataFrame,
     historical_shares: pl.DataFrame,
+    st_history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """保留完整标的历史输入, 单批计算宽表后仅累积落盘窄表。"""
     from app.services import preferences
@@ -1522,6 +1539,8 @@ def _compute_storage_batches(
                          if not instruments.is_empty() else instruments),
             historical_shares=(historical_shares.filter(pl.col("symbol").is_in(batch))
                                if not historical_shares.is_empty() else historical_shares),
+            st_history=(st_history.filter(pl.col("symbol").is_in(batch))
+                        if st_history is not None and not st_history.is_empty() else st_history),
         )
         # 下一批开始前释放宽表; 分区发布仍在所有计算批次成功之后。
         if not part.is_empty():
@@ -1555,6 +1574,7 @@ def recompute_daily_symbols(
     factors = _load_factors(root / ("adj_factor_etf" if asset_type == "etf" else "adj_factor") / "all.parquet") if asset_type != "index" else pl.DataFrame()
     instruments = repo.get_instruments_asset("stock") if asset_type == "stock" else pl.DataFrame()
     shares = load_share_history(root) if asset_type == "stock" else pl.DataFrame()
+    st_hist = load_st_history(root) if asset_type == "stock" else pl.DataFrame()
     batch_size = max(1, min(preferences.get_enriched_batch_size(), 200))
     publication = EnrichedPublication(root, asset_type, recover=True,
                                      claim_wait_s=_PUBLICATION_CLAIM_WAIT_S, purpose="daily_repair")
@@ -1582,6 +1602,7 @@ def recompute_daily_symbols(
                 factors=factors.filter(pl.col("symbol").is_in(batch)) if not factors.is_empty() else factors,
                 instruments=instruments.filter(pl.col("symbol").is_in(batch)) if not instruments.is_empty() else instruments,
                 historical_shares=shares.filter(pl.col("symbol").is_in(batch)) if not shares.is_empty() else shares,
+                st_history=st_hist.filter(pl.col("symbol").is_in(batch)) if not st_hist.is_empty() else st_hist,
             )
             output = _select_storage_cols(enriched.filter(pl.col("date") >= start))
             written += repo.replace_enriched_rows(asset_type, output, start=start, symbols=batch, publication=publication)
@@ -1679,6 +1700,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     except Exception as e:  # noqa: BLE001
         logger.warning("instruments 读取失败: %s", e)
     historical_shares = load_share_history(d)
+    st_history = load_st_history(d)
 
     if new_dates_only:
         # ── 向后增量模式 ──
@@ -1728,6 +1750,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 factors=factors,
                 instruments=instruments,
                 historical_shares=historical_shares,
+                st_history=st_history,
             )
 
             # 只保留新日期的行
@@ -1771,6 +1794,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                     factors=factors_sym,
                     instruments=inst_sym,
                     historical_shares=shares_sym,
+                    st_history=st_history,
                 )
                 for date_df in enriched_sym.partition_by("date"):
                     dt = date_df["date"][0]
@@ -1873,6 +1897,10 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 historical_shares.filter(pl.col("symbol").is_in(batch_syms))
                 if not historical_shares.is_empty() else historical_shares
             )
+            batch_st = (
+                st_history.filter(pl.col("symbol").is_in(batch_syms))
+                if st_history is not None and not st_history.is_empty() else st_history
+            )
 
             # 计算
             enriched = compute_enriched(
@@ -1880,6 +1908,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 factors=batch_factors,
                 instruments=batch_inst,
                 historical_shares=batch_shares,
+                st_history=batch_st,
             )
 
             if not enriched.is_empty():
@@ -2060,6 +2089,7 @@ def compute_enriched_today(
     today_ohlcv: pl.DataFrame,
     instruments: pl.DataFrame | None = None,
     elapsed_minutes: float | None = None,
+    st_history: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """用昨天的递推状态 + 今天的 OHLCV 增量计算今天的 enriched 数据。
 
@@ -2301,7 +2331,7 @@ def compute_enriched_today(
 
     # ---- 涨跌停判定价 + 换手率 + 连板 (信号布尔列由定义注入) ----
     if instruments is not None and not instruments.is_empty():
-        df = _compute_limit_signals_today(df, instruments)
+        df = _compute_limit_signals_today(df, instruments, st_history=st_history)
     else:
         # 无 instruments 时无法可靠算换手率与连板: 补显式空值列保持存储 schema 完整,
         # 绝不伪装为 0, 同时避免下游策略按列名引用直接 ColumnNotFoundError (#622)
@@ -2369,7 +2399,7 @@ def compute_enriched_today(
     return df
 
 
-def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
+def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame, *, st_history=None) -> pl.DataFrame:
     """盘中增量版的涨跌停/换手率/炸板/连板计算。"""
     inst_cols = ["symbol"]
     for c in ["float_shares", "limit_up", "limit_down", "listing_date"]:
@@ -2380,17 +2410,6 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
             pl.col("as_of").cast(pl.Date, strict=False).alias("_instrument_as_of")
         )
     inst_subset = instruments.select(inst_cols).unique(subset=["symbol"])
-    if "name" in instruments.columns:
-        st_flag = (
-            instruments
-            .select(
-                "symbol",
-                polars_is_risk_warning_name(pl.col("name")).alias("_is_st"),
-            )
-            .unique(subset=["symbol"])
-        )
-        inst_subset = inst_subset.join(st_flag, on="symbol", how="left")
-
     inst_subset = _attach_no_limit_window(inst_subset)
 
     df = df.join(inst_subset, on="symbol", how="left", suffix="_inst")
@@ -2416,12 +2435,12 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
     # 历史复权因子无法证明当日的除权参考价。缺少行情参考价时，仅采用当日权威限价。
     reference = pl.col("_prev_close_raw") if "_prev_close_raw" in df.columns else pl.lit(None, dtype=pl.Float64)
     prev_raw = pl.when(reference.is_finite() & (reference > 0)).then(reference)
-    is_risk_warning = pl.col("_is_st") if "_is_st" in df.columns else pl.lit(False)
+    df = attach_st_status(df, st_history, instruments=instruments)
     trade_date = pl.col("date") if "date" in df.columns else pl.lit(cn_today())
     limit_pct = polars_price_limit_pct(
         pl.col("symbol"),
         trade_date,
-        is_risk_warning,
+        pl.col("is_st"),
     ).alias("_limit_pct")
 
     limit_up_price = polars_limit_price(prev_raw, limit_pct, up=True)
@@ -2487,6 +2506,7 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
     # 无涨跌幅限制日 / 昨收与权威价均缺失 → null; 引用它的自定义信号
     # (signal_limit_* 等) 由 compute_enriched_today 末尾按定义注入。
     df = df.with_columns([
+        no_price_limit.fill_null(False).alias("no_price_limit"),
         pl.when(no_price_limit | ~up_ok).then(None)
           .otherwise(effective_limit_up - 0.005)
           .alias("limit_up_price"),
@@ -2529,7 +2549,7 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
     ])
 
     # 清理
-    cleanup = ["_limit_pct", "_is_st", "limit_up", "limit_down", "_instrument_as_of",
+    cleanup = ["_limit_pct", "_is_st", "_legacy_is_st", "limit_up", "limit_down", "_instrument_as_of",
                "_no_limit_days", "_no_limit_until", "listing_date"]
     for c in df.columns:
         if c.endswith("_inst"):

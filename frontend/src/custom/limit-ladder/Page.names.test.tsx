@@ -26,10 +26,10 @@ it.each(['up', 'down'] as const)('keeps names, stock navigation and the requeste
   client.setQueryData([...QK.limitLadder(requestedDate), undefined, direction], {
     as_of: '2026-11-10',
     tiers: [{ boards: 3, count: 4, stocks: [
-      { symbol: '002623.SZ', name: null, status, consecutive_limit_ups: 3, is_one_word: true },
-      { symbol: '002708.SZ', name: '', status, consecutive_limit_ups: 3 },
-      { symbol: '600000.SH', name: '   ', status, consecutive_limit_ups: 3 },
-      { symbol: '603706.SH', name: '东方环宇', status, consecutive_limit_ups: 3 },
+      { symbol: '002623.SZ', name: null, is_st: false, is_delisted: false, status, consecutive_limit_ups: 3, is_one_word: true },
+      { symbol: '002708.SZ', name: '', is_st: false, is_delisted: false, status, consecutive_limit_ups: 3 },
+      { symbol: '600000.SH', name: '   ', is_st: false, is_delisted: false, status, consecutive_limit_ups: 3 },
+      { symbol: '603706.SH', name: '东方环宇', is_st: false, is_delisted: false, status, consecutive_limit_ups: 3 },
     ] }],
   })
   const host = document.createElement('div')

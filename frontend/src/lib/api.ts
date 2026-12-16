@@ -308,7 +308,7 @@ export interface MinuteGapRow {
 }
 
 export interface PriceLimitInfo {
-  rate: number
+  rate: number | null
   limit_up: number | null
   limit_down: number | null
   /** 注册制新股上市初期无涨跌幅窗口内为 true: 不画涨跌停带, y 轴按实际数据自适应 */
@@ -1144,10 +1144,12 @@ export interface AbnormalWindowInfo {
 export type AbnormalStatus = 'triggered' | 'edge' | 'watch'
 
 export interface AbnormalRow {
+  is_st?: boolean | null
+  is_delisted?: boolean | null
   symbol: string
   name: string | null
   board: string
-  st: boolean
+  st: boolean | null
   close: number | null
   rt_pct: number | null
   windows: Record<string, AbnormalWindowInfo>
@@ -1176,6 +1178,8 @@ export type IntradaySignalKey = 'limit_up' | 'broken' | 'recovery' | 'limit_down
   | 'new_high' | 'new_low' | 'volume_surge'
 
 export interface AbnormalIntradayRow {
+  is_st?: boolean | null
+  is_delisted?: boolean | null
   symbol: string
   name?: string | null
   close?: number | null
@@ -1506,6 +1510,8 @@ export function genRuleId(): string {
 
 // ===== Limit Ladder =====
 export interface LimitLadderStock {
+  is_st?: boolean | null
+  is_delisted?: boolean | null
   symbol: string
   name?: string | null
   close?: number | null
@@ -2334,6 +2340,7 @@ export type ProviderField =
   | 'depth5_data_provider'
   | 'realtime_data_provider'
   | 'financial_data_provider'
+  | 'st_data_provider'
 
 /** 能力路由矩阵中的一个候选源 (candidates 只含当前确实可提供该能力的源) */
 export interface CapabilityCandidate {
@@ -2591,6 +2598,7 @@ export interface Preferences {
   minute_history_days?: number | null
   depth5_data_provider?: string
   realtime_data_provider?: string
+  st_data_provider?: string
   financial_data_provider?: string
   data_source_job_timeout_s: number
   data_source_long_job_timeout_s: number
@@ -4383,6 +4391,9 @@ export const api = {
     '/api/pipeline/run', { method: 'POST' },
   ),
   /** 独立同步除权因子 (全历史 + 受影响个股 enriched 局部重算), 与管道共用任务槽 */
+  pipelineStRun: (body: { start_date?: string; end_date?: string } = {}) =>
+    request<{ job_id: string }>('/api/pipeline/st/run', { method: 'POST', body: JSON.stringify(body) }),
+
   pipelineAdjFactorRun: () => request<{ job_id: string; reused: boolean }>(
     '/api/pipeline/adj-factor/run', { method: 'POST' },
   ),

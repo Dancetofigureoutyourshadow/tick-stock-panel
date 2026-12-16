@@ -62,6 +62,7 @@ import { ExtDataStatCard } from '@/components/ext-data/ExtDataStatCard'
 import { CreateExtDialog } from '@/components/ext-data/CreateExtDialog'
 import { EditExtDialog } from '@/components/ext-data/EditExtDialog'
 import { ExtConfigImportDialog } from '@/components/ext-data/ExtConfigTransfer'
+import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 
 export function Data() {
   const qc = useQueryClient()
@@ -966,6 +967,13 @@ export function Data() {
                 onEdit={() => setEditingExt(ext)}
               />
             ))}
+            <ExtensionSlot
+              name="data.cards"
+              context={{
+                disabled: !!activeJobId || !routeCapUsable(matrix.data, 'st_history'),
+                onStarted: (id) => { setActiveJobId(id); startTime.current = Date.now() },
+              }}
+            />
           </div>
         </div>
 

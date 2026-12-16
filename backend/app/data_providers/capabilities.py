@@ -27,6 +27,11 @@ from app.data_providers import custom as custom_sources
 
 CAPABILITY_REGISTRY: list[dict] = [
     {
+        "id": "st_history", "label": "ST 历史", "desc": "按生效日和公告日解析风险警示状态",
+        "field": "st_data_provider", "default": "cninfo_st", "tf_tier": "none",
+        "tickflow": False,
+    },
+    {
         "id": "daily",
         "label": "日K",
         "desc": "历史K线与实时覆写",
@@ -163,7 +168,7 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
     for cap in CAPABILITY_REGISTRY:
         # field=None → 不可路由能力 (仅 TickFlow 提供, 无路由偏好), 生效源恒为默认
         effective = current.get(cap["field"], cap["default"]) if cap["field"] else cap["default"]
-        tf_available = tier_rank >= _TIER_RANK[cap["tf_tier"]]
+        tf_available = cap.get("tickflow", True) and tier_rank >= _TIER_RANK[cap["tf_tier"]]
         candidates: list[dict] = []
         pending: list[dict] = []
         if tf_available:
@@ -224,6 +229,7 @@ def _current_routing() -> dict[str, str]:
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
         "financial_data_provider": preferences.get_financial_provider(),
+        "st_data_provider": preferences.get_st_data_provider(),
     }
 
 
@@ -247,7 +253,7 @@ def resolve_capability_sources(tickflow_tier: str = "none") -> list[dict]:
         if not field:
             continue
         effective = current.get(field, cap["default"])
-        tf_available = tier_rank >= _TIER_RANK[cap["tf_tier"]]
+        tf_available = cap.get("tickflow", True) and tier_rank >= _TIER_RANK[cap["tf_tier"]]
         provider_names = {"tickflow"} if tf_available else set()
         provider_names |= {
             s["name"] for s in sources

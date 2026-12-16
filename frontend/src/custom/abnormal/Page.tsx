@@ -1,3 +1,4 @@
+import { isKnownOrdinarySecurity } from '@/lib/security-status'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
@@ -477,7 +478,7 @@ function IntradayView({ onPreview }: {
           : boardFilter === '科创板' ? '科' : '北'
       list = list.filter(r => (boardTag(r.symbol)?.label ?? null) === want)
     }
-    if (excludeSt) list = list.filter(r => !(r.name ?? '').toUpperCase().includes('ST'))
+    if (excludeSt) list = list.filter(isKnownOrdinarySecurity)
     const s = query.trim().toLowerCase()
     if (s) list = list.filter(r => `${r.symbol} ${r.name ?? ''}`.toLowerCase().includes(s))
     return list
@@ -696,7 +697,7 @@ function DeviationView({ onPreview }: {
   const [minCloseness, setMinCloseness] = useState(0.5)
   const [query, setQuery] = useState('')
   const [watchlistOnly, setWatchlistOnly] = useState(false)
-  // 默认过滤 ST/*ST 风险警示股票 (口径与后端 is_st_name 一致: 名称含 ST)
+  // 仅保留插件历史明确为非 ST、非退市的股票
   const [excludeSt, setExcludeSt] = useState(true)
 
   const { data: quoteStatus } = useQuoteStatus()
@@ -758,7 +759,7 @@ function DeviationView({ onPreview }: {
     }
     if (boardFilter !== 'all') list = list.filter(r => r.board === boardFilter)
     if (watchlistOnly) list = list.filter(r => watchSymbols.has(r.symbol))
-    if (excludeSt) list = list.filter(r => !(r.name ?? '').toUpperCase().includes('ST'))
+    if (excludeSt) list = list.filter(isKnownOrdinarySecurity)
     const q = query.trim().toLowerCase()
     if (q) {
       list = list.filter(r => `${r.symbol} ${r.name ?? ''}`.toLowerCase().includes(q))

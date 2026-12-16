@@ -37,6 +37,7 @@ const ALLOWED_SLOT_NAMES: ReadonlySet<FrontendSlotName> = new Set<FrontendSlotNa
   'layout.header.quick',
   'layout.market.extra',
   'settings.system.section',
+  'data.cards',
   'stock-preview.tabs',
   'stock-preview.side-panels',
   'stock-preview.footer',

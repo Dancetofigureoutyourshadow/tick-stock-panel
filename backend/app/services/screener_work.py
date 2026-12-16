@@ -23,11 +23,14 @@ def digest(value) -> str:
 
 
 def hard_identity(repo, engine, asset_type: str) -> tuple:
+    from app.risk_warning import history_version
+
     root = Path(repo.store.data_dir)
     return (
         str(root.resolve()), id(engine), id(getattr(engine, "_strategies", None)),
         getattr(engine, "definition_revision", 0),
         daily_health.revision(root, asset_type),
+        history_version(root) if asset_type == "stock" else None,
         tuple(store.fingerprint(root) for store in _DEFINITIONS),
         digest(strategy_config.list_overrides(root)),
     )
@@ -38,7 +41,10 @@ def source_version(repo, asset_type: str, timeframe: str, as_of: date) -> object
     if timeframe == "1d":
         getter = getattr(repo, "get_enriched_generation_snapshot", None)
         if callable(getter):
-            return getter(asset_type).through(as_of)
+            from app.risk_warning import history_version
+
+            version = history_version(repo.store.data_dir) if asset_type == "stock" else None
+            return getter(asset_type).through(as_of), version
     folder = {"stock": "kline_minute", "etf": "kline_etf_minute", "index": "kline_index_minute"}[asset_type]
     partition = Path(repo.store.data_dir) / folder / f"date={as_of}"
     return tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in sorted(partition.glob("*.parquet")))

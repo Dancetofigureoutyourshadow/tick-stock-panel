@@ -1,3 +1,4 @@
+import { isKnownOrdinarySecurity } from '@/lib/security-status'
 import React, { useState, useCallback, useMemo, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useLocation } from 'react-router-dom'
@@ -671,7 +672,6 @@ const BOARD_TABS: { key: FilterKey; label: string }[] = [
 
 function matchFilter(stock: LimitLadderStock, key: FilterKey): boolean {
   const s = stock.symbol
-  const n = (stock.name ?? '').toUpperCase()
   switch (key) {
     case 'limit_up':
       return stock.status === 'limit_up' || !stock.status
@@ -684,7 +684,7 @@ function matchFilter(stock: LimitLadderStock, key: FilterKey): boolean {
     case 'failed':
       return stock.status === 'failed'
     case 'main':
-      return !/^(300|301|688)/.test(s) && !/\.BJ$/.test(s) && !n.includes('ST')
+      return !/^(300|301|688)/.test(s) && !/\.BJ$/.test(s) && isKnownOrdinarySecurity(stock)
     case 'chinext':
       return /^(300|301)/.test(s)
     case 'star':
@@ -692,7 +692,7 @@ function matchFilter(stock: LimitLadderStock, key: FilterKey): boolean {
     case 'bj':
       return /\.BJ$/.test(s)
     case 'st':
-      return n.includes('ST')
+      return stock.is_st === true
   }
 }
 

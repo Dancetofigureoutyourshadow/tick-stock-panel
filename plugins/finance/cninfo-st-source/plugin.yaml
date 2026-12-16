@@ -1,0 +1,32 @@
+name: cninfo_st
+version: 1.4.1
+plugin_api_version: 1
+display_name: 巨潮简称变更 · ST 历史
+author: 本地数据源扩展
+runtime: none
+entry: provider:Provider
+check: provider:availability
+requires_app: '>=0.4.3'
+requires_python: '>=3.11'
+platforms: [any]
+requires: [polars, tivelo-market-cn]
+datasets: [st_history]
+homepage: https://webapi.cninfo.com.cn/
+homepage_label: 巨潮数据服务
+description: |
+  用巨潮 p_stock2109（证券简称变更历史）抓取每只 A 股的历史简称变更事件，产出 ST 历史状态事件表
+  data/financials/st_name_changes/part.parquet，供回测按「交易日当天是否 ST」判定 ±5%/±10% 涨跌停，
+  消除用当前简称快照广播历史的未来函数。无需账号或 Token。
+  安装后接入独立 ST 历史能力，盘后在技术指标计算前同步；支持当天及指定日期范围补同步。
+  当前仅认证沪深覆盖，北交所明确报告为不支持。空事件不代表从未 ST。
+  1.4.1 增加限流自适应恢复：失败后冷却，以单只股票探测通过后恢复 5 并发。
+usage_notes:
+  - 在数据源设置将 ST 历史路由至 cninfo_st，盘后管道自动同步。
+  - 指定日期范围使用 POST /api/pipeline/st/run；失败保留旧表且不推进成功水位。
+  - 产出 schema：symbol/change_date/announce_date/name/is_st/source。
+  - 日常同步按成功日期水位增量查询，保留已有戴帽和摘帽历史；无变更返回 0 条。
+  - 默认 5 个工作线程并发查询；遇到限流或网络失败后停止派发，冷却等待，再用单只股票探测恢复状态。
+  - 探测成功后恢复并发；探测再次失败则加倍等待并继续单股探测，直至成功、取消或任务超时。
+  - 所有股票成功才合并历史并推进水位；非限流错误使整批失败，取消排队请求。
+  - 不用当前名称填补未知历史；仅已公告且已生效的事件用于当日判断。
+install_hint: 需支持 st_history 能力的主程序及系统 openssl。

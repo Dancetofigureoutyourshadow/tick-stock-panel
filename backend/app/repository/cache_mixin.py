@@ -276,7 +276,7 @@ class CacheMixin:
                 # 按扫描 schema 筛选而非仅看最新日分区, 避免最新日缺列拖累历史分区 (#622)
                 read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
                                          "volume", "amount", "quote_ts", "raw_close", "raw_high", "raw_low",
-                                         "turnover_rate", "consecutive_limit_ups", "consecutive_limit_downs"]
+                                         "turnover_rate", "total_shares", "consecutive_limit_ups", "consecutive_limit_downs"]
                              if c in lf_cols]
 
                 step = time.perf_counter()
@@ -310,7 +310,7 @@ class CacheMixin:
                                 len(df_full), time.perf_counter() - step)
 
                     # 缓存完整历史 (含指标+必要基础信息) 供 filter_history/backtest 直接复用
-                    if self.get_matrix_data_generation("stock") != refresh_generation:
+                    if self.get_enriched_generation_snapshot("stock").generation != refresh_generation:
                         raise EnrichedGenerationUnavailableError(
                             "enriched data changed while refreshing its history cache"
                         )
@@ -859,6 +859,20 @@ class CacheMixin:
         if root is not None:
             assert_usable(root, asset_type, symbols=symbols, end=end, enriched_only=True)
 
+    def get_st_history(self) -> pl.DataFrame:
+        """Plugin-normalized dated events; never an instrument-name snapshot."""
+        from app.risk_warning import get_st_history
+
+        root = getattr(getattr(self, "store", None), "data_dir", None)
+        return get_st_history(root) if root is not None else pl.DataFrame()
+
+    def _with_st_history(self, frame: pl.DataFrame, asset_type: str = "stock") -> pl.DataFrame:
+        from app.risk_warning import attach_st_status
+
+        if asset_type != "stock" and not frame.is_empty():
+            frame = frame.with_columns(pl.lit(asset_type).alias("asset_type"))
+        return attach_st_status(frame, self.get_st_history())
+
     def get_enriched_latest(self, *, symbols=None, end=None, refresh: bool = True) -> tuple[pl.DataFrame, date | None]:
         """返回缓存的 enriched 最新日 DataFrame + 日期。refresh=False 仅读已有快照。
 
@@ -875,7 +889,7 @@ class CacheMixin:
         frame = self._enriched_cache
         if symbols is not None:
             frame = frame.filter(pl.col("symbol").is_in(symbols))
-        return frame, self._enriched_cache_date
+        return self._with_st_history(frame), self._enriched_cache_date
 
     def get_enriched_latest_asset(self, asset_type: str, refresh: bool = True) -> tuple[pl.DataFrame, date | None]:
         """按资产类型返回最新 enriched 缓存。stock 保持旧缓存语义。
@@ -892,13 +906,13 @@ class CacheMixin:
                 self._refresh_etf_enriched()
             if self._etf_enriched_cache is None:
                 return pl.DataFrame(), self._etf_enriched_cache_date
-            return self._etf_enriched_cache, self._etf_enriched_cache_date
+            return self._with_st_history(self._etf_enriched_cache, "etf"), self._etf_enriched_cache_date
         if asset_type == "index":
             if self._index_enriched_cache is None and refresh:
                 self._refresh_index_enriched()
             if self._index_enriched_cache is None:
                 return pl.DataFrame(), self._index_enriched_cache_date
-            return self._index_enriched_cache, self._index_enriched_cache_date
+            return self._with_st_history(self._index_enriched_cache, "index"), self._index_enriched_cache_date
         return pl.DataFrame(), None
 
     def remember_prepared_daily(self, asset_type: str, frame: pl.DataFrame) -> None:
@@ -947,7 +961,10 @@ class CacheMixin:
             return None
         if "date" not in cache.columns:
             return None
-        key = (target_date, lookback_days, include_target)
+        from app.risk_warning import history_signature
+
+        root = getattr(getattr(self, "store", None), "data_dir", None)
+        key = (target_date, lookback_days, include_target, history_signature(root) if root is not None else ())
         cached_slice = self._get_history_slice(cache, key)
         if cached_slice is not None:
             return cached_slice
@@ -963,7 +980,7 @@ class CacheMixin:
         lookback_start = trading_dates[max(0, end - max(0, lookback_days) - 1)]
         day = pl.col("date")
         in_window = day <= target_date if include_target else day < target_date
-        window = cache.filter((day >= lookback_start) & in_window)
+        window = self._with_st_history(cache.filter((day >= lookback_start) & in_window))
         self._put_history_slice(cache, key, window)
         return window
 
@@ -1002,7 +1019,7 @@ class CacheMixin:
                 state["dates"] = dates
         return dates
 
-    def _get_history_slice(self, base: pl.DataFrame, key: tuple[date, int, bool]) -> pl.DataFrame | None:
+    def _get_history_slice(self, base: pl.DataFrame, key: tuple[date, int, bool, tuple]) -> pl.DataFrame | None:
         with _HISTORY_SLICE_LOCK:
             state = self._history_slice_store()
             if state["base"] is not base:
@@ -1014,7 +1031,7 @@ class CacheMixin:
             return hit
 
     def _put_history_slice(
-        self, base: pl.DataFrame, key: tuple[date, int, bool], window: pl.DataFrame,
+        self, base: pl.DataFrame, key: tuple[date, int, bool, tuple], window: pl.DataFrame,
     ) -> None:
         size = window.estimated_size()
         if size > self._HISTORY_SLICE_MAX_BYTES:
@@ -1084,6 +1101,11 @@ class CacheMixin:
         if columns:
             # 保持旧接口空结果的完整 schema, 非空时沿用请求列校验。
             df = cache.clear() if df.is_empty() else df.select(existing)
+        if df.is_empty():
+            return df
+        df = self._with_st_history(df)
+        if columns:
+            df = df.select([*existing, *[col for col in columns if col in {"is_st", "is_delisted"} and col not in existing]])
         return df.sort(["symbol", "date"])
 
     def get_enriched_history_span(self) -> tuple[date, date] | None:

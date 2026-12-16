@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import date as _date
 from pathlib import Path
 
 import polars as pl
@@ -446,6 +447,26 @@ def run_now(
         skipped.append("sync_adj")
         logger.info("sync_adj skipped: no ADJ_FACTOR capability")
 
+    # ST history is authoritative; a provider failure stops dependent publication.
+    from app.data_providers import custom as st_sources
+    from app.services import st_sync
+
+    st_result = None
+    st_provider = _prefs.get_st_data_provider()
+    if (st_sources.provider_has_dataset(st_provider, "st_history")
+            and st_sync.resolve_symbols(repo.store.data_dir, None)):
+        emit("sync_st", 60, "增量同步 ST 历史事件…")
+        st_result = st_sync.sync_st_history(
+            repo.store.data_dir, end_date=today,
+            on_chunk_done=lambda cur, total: emit(
+                "sync_st", 60 + int(4 * cur / total), f"ST 历史 {cur}/{total}",
+                stage_pct=int(100 * cur / total), skip_log=True,
+            ),
+        )
+        affected_symbols = sorted(set(affected_symbols) | set(st_result["changed_symbols"]))
+    else:
+        skipped.append("sync_st")
+
     # Step 2: 计算 enriched
     #   判断策略:
     #     - 首次 (enriched 目录不存在) → 全量
@@ -535,6 +556,9 @@ def run_now(
         logger.info("compute_enriched: skip (no new daily, no adj_factor changes)")
     _refresh_single_view(repo, "kline_enriched")
     _invalidate("enriched")
+
+    if st_result is not None and written_enriched > 0:
+        st_sync.acknowledge_recomputed(repo.store.data_dir, st_result)
 
     # Step 2.1: 数据充足性可见化 (#303) — 空库首跑/仅当日实时覆写 1 天的库,
     # 均线/动量/量比等指标暖机不足, 管道各 stage 都"成功"但策略会静默全 0。
@@ -852,6 +876,47 @@ def run_now(
         raise PipelineStageError(stage_errors)
 
     return result
+
+
+def run_st_sync(
+    repo: KlineRepository,
+    start_date: _date | None = None,
+    end_date: _date | None = None,
+    *,
+    symbols: list[str] | None = None,
+    on_progress: ProgressCb | None = None,
+) -> dict:
+    """Manual ST-only day/range synchronization through the shared pipeline job."""
+    from app.services import st_sync
+
+    emit = on_progress or _noop
+    emit("sync_st", 1, "增量同步 ST 历史事件…")
+
+    def progress(cur: int, total: int) -> None:
+        emit("sync_st", 1 + int(59 * cur / total), f"ST 历史 {cur}/{total}",
+             stage_pct=int(100 * cur / total), skip_log=True)
+
+    result = st_sync.sync_st_history(
+        repo.store.data_dir, start_date, end_date, symbols=symbols, on_chunk_done=progress,
+    )
+    written = 0
+    enriched = repo.store.data_dir / "kline_daily_enriched"
+    if result["changed_symbols"] and any(enriched.glob("date=*")):
+        emit("compute_enriched", 65, f"更新 ST 影响的 {len(result['changed_symbols'])} 只股票的历史指标…")
+        written = run_pipeline(
+            symbols=result["changed_symbols"], data_dir=repo.store.data_dir,
+            on_batch_done=lambda cur, total: emit(
+                "compute_enriched", 65 + int(30 * cur / total), f"计算指标 批次 {cur}/{total}",
+                stage_pct=int(100 * cur / total), skip_log=True,
+            ),
+        )
+        _refresh_single_view(repo, "kline_enriched")
+        _invalidate("enriched")
+        if written > 0:
+            st_sync.acknowledge_recomputed(repo.store.data_dir, result)
+    emit("done", 100, f"ST 同步完成，变更 {result['events_changed']} 条；"
+         f"状态未变 {result.get('symbols_unchanged', 0)} 只；不支持 {len(result['unsupported_symbols'])} 只")
+    return {"st_sync": result, "enriched_days": written}
 
 
 def run_adj_factor_sync(

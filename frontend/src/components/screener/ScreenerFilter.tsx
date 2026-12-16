@@ -1,3 +1,4 @@
+import { isKnownOrdinarySecurity } from '@/lib/security-status'
 import { useMemo } from 'react'
 import { X, RotateCcw, Filter, Plus, Check } from 'lucide-react'
 import { BOARDS, getBoardType } from '@/lib/board'
@@ -371,7 +372,7 @@ export function applyFilter<T extends Record<string, any>>(
       const board = getBoardType(r.symbol)
       if (!board || !f.boards.includes(board)) return false
     }
-    if (f.excludeST && /ST|退/i.test(String(r.name ?? ''))) return false
+    if (f.excludeST && !isKnownOrdinarySecurity(r)) return false
     for (const cond of active) {
       if (!matchCondition(r, cond, extTables)) return false
     }

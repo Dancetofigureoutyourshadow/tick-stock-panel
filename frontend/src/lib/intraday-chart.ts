@@ -76,8 +76,10 @@ export function getLimitPrices(prevClose: number, priceLimit?: PriceLimitInfo, a
   limitDown: number    // 跌停价 (四舍五入)
   upPct: number        // 实际涨停幅度 (如 9.97)
   downPct: number      // 实际跌停幅度 (如 -9.97)
-} {
-  const pct = priceLimit && Number.isFinite(priceLimit.rate) ? priceLimit.rate : 0.10
+} | undefined {
+  const pct = typeof priceLimit?.rate === 'number' && Number.isFinite(priceLimit.rate)
+    ? priceLimit.rate
+    : assetType === 'etf' ? 0.10 : Number.NaN
   const rawUp = prevClose * (1 + pct)
   const rawDown = prevClose * (1 - pct)
   // 权威价格优先; 兜底按 ETF 0.001 元、股票 0.01 元的报价单位取整。
@@ -87,6 +89,7 @@ export function getLimitPrices(prevClose: number, priceLimit?: PriceLimitInfo, a
   const limitDown = isValidPrice(priceLimit?.limit_down)
     ? priceLimit.limit_down
     : roundPriceToTick(rawDown, assetType)
+  if (!isValidPrice(limitUp) || !isValidPrice(limitDown)) return undefined
   const upPct = (limitUp - prevClose) / prevClose * 100
   const downPct = (limitDown - prevClose) / prevClose * 100
   return { limitUp, limitDown, upPct, downPct }

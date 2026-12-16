@@ -25,6 +25,24 @@ def load_share_history(data_dir: Path) -> pl.DataFrame:
         return pl.DataFrame()
 
 
+def load_st_history(data_dir: Path) -> pl.DataFrame:
+    """读取本地 ST 简称变更事件；未同步或损坏时返回空表。
+
+    change_date 是生效日期，announce_date 是已知日期，由状态解析器分别校验。
+    缺少公告日期的事件不能作为已知历史状态。
+    """
+    path = data_dir / "financials" / "st_name_changes" / "part.parquet"
+    if not path.exists():
+        return pl.DataFrame()
+    try:
+        history = pl.read_parquet(path, glob=False)
+        if not {"symbol", "change_date", "name", "is_st"} <= set(history.columns):
+            return pl.DataFrame()
+        return history
+    except (OSError, pl.exceptions.PolarsError):
+        return pl.DataFrame()
+
+
 def _apply_historical_shares(
     rows: pl.DataFrame,
     shares: pl.DataFrame | None,

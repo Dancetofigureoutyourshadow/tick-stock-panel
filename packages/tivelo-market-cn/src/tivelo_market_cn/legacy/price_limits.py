@@ -41,17 +41,16 @@ def price_limit_pct(
     symbol: str,
     trade_date: date,
     *,
-    is_risk_warning: bool = False,
-) -> float:
+    is_risk_warning: bool | None = None,
+) -> float | None:
     base = board_limit_pct(symbol)
     if _is_gem(symbol) and trade_date < GEM_20PCT_LIMIT_START_DATE:
         base = MAIN_BOARD_LIMIT
-    if (
-        base == MAIN_BOARD_LIMIT
-        and is_risk_warning
-        and trade_date < MAIN_BOARD_ST_LIMIT_CHANGE_DATE
-    ):
-        return LEGACY_MAIN_BOARD_ST_LIMIT
+    if base == MAIN_BOARD_LIMIT and trade_date < MAIN_BOARD_ST_LIMIT_CHANGE_DATE:
+        if is_risk_warning is None:
+            return None
+        if is_risk_warning:
+            return LEGACY_MAIN_BOARD_ST_LIMIT
     return base
 
 
@@ -60,8 +59,9 @@ def create_legacy_minute_limits(*, configuration_json: str):
     if configuration_json != "{}":
         raise ValueError("The legacy A-share minute preset has no adjustable fields")
 
-    def limit_for(symbol: str, trading_date: date, name: str) -> float:
-        return price_limit_pct(symbol, trading_date, is_risk_warning=is_risk_warning_name(name))
+    def limit_for(symbol: str, trading_date: date, is_st: bool | None) -> float | None:
+        status = is_st if isinstance(is_st, bool) else None
+        return price_limit_pct(symbol, trading_date, is_risk_warning=status)
 
     return limit_for
 
@@ -178,12 +178,12 @@ def polars_price_limit_pct(
         .then(BEIJING_BOARD_LIMIT)
         .otherwise(MAIN_BOARD_LIMIT)
     )
-    legacy_main_st = (
-        is_risk_warning.fill_null(False)
-        & ~is_non_main
-        & (trade_date < pl.lit(MAIN_BOARD_ST_LIMIT_CHANGE_DATE))
+    legacy_main = ~is_non_main & (trade_date < pl.lit(MAIN_BOARD_ST_LIMIT_CHANGE_DATE))
+    return (
+        pl.when(legacy_main & is_risk_warning.is_null()).then(None)
+        .when(legacy_main & is_risk_warning).then(LEGACY_MAIN_BOARD_ST_LIMIT)
+        .otherwise(base).cast(pl.Float64)
     )
-    return pl.when(legacy_main_st).then(LEGACY_MAIN_BOARD_ST_LIMIT).otherwise(base).cast(pl.Float64)
 
 
 def polars_is_risk_warning_name(name: pl.Expr) -> pl.Expr:
@@ -210,9 +210,7 @@ def numpy_limit_pct_vectors(
         count=len(symbols),
     )
     legacy = current.copy()
-    for asset_id, (_symbol, name) in enumerate(zip(symbols, names, strict=True)):
-        if current[asset_id] == MAIN_BOARD_LIMIT and is_risk_warning_name(name):
-            legacy[asset_id] = LEGACY_MAIN_BOARD_ST_LIMIT
+    legacy[current == MAIN_BOARD_LIMIT] = np.nan
     return legacy, current
 
 
@@ -223,11 +221,9 @@ def numpy_gem_pre_registration_vector(
 ) -> np.ndarray:
     """Limits before GEM_20PCT_LIMIT_START_DATE: ChiNext falls back to the main-board rule."""
     result = legacy.copy()
-    for asset_id, (symbol, name) in enumerate(zip(symbols, names, strict=True)):
+    for asset_id, symbol in enumerate(symbols):
         if _is_gem(str(symbol)):
-            result[asset_id] = (
-                LEGACY_MAIN_BOARD_ST_LIMIT if is_risk_warning_name(name) else MAIN_BOARD_LIMIT
-            )
+            result[asset_id] = np.nan
     return result
 
 
@@ -249,10 +245,11 @@ def numpy_price_limit_matrix(
     trading_dates: Sequence[date],
     symbols: Sequence[str],
     names: Sequence[str],
+    *, is_st: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build a float32 time-by-asset matrix only for strategies that request it."""
     result = np.empty((len(trading_dates), len(symbols)), dtype=np.float32)
-    return write_numpy_price_limit_matrix(result, trading_dates, symbols, names)
+    return write_numpy_price_limit_matrix(result, trading_dates, symbols, names, is_st=is_st)
 
 
 def write_numpy_price_limit_matrix(
@@ -262,6 +259,7 @@ def write_numpy_price_limit_matrix(
     names: Sequence[str],
     *,
     valid: np.ndarray | None = None,
+    is_st: np.ndarray | None = None,
 ) -> np.ndarray:
     """Write date-aware limits directly into an existing matrix or memmap."""
     expected_shape = (len(trading_dates), len(symbols))
@@ -287,6 +285,12 @@ def write_numpy_price_limit_matrix(
     if pre_gem_rows.any():
         pre_gem = numpy_gem_pre_registration_vector(symbols, legacy, names)
         target[pre_gem_rows] = pre_gem.astype(np.float32, copy=False)
+    if is_st is not None:
+        if is_st.shape != expected_shape:
+            raise ValueError("ST status matrix shape mismatch")
+        dependent = np.isnan(target)
+        target[dependent & (is_st == 0)] = MAIN_BOARD_LIMIT
+        target[dependent & (is_st == 1)] = LEGACY_MAIN_BOARD_ST_LIMIT
     if valid is not None:
         target[~valid] = np.nan
     return target
@@ -300,9 +304,9 @@ def numpy_limit_price(
 ) -> np.ndarray:
     """NumPy counterpart of :func:`polars_limit_price`."""
     sign = 1 if up else -1
-    numerator = np.rint((1.0 + sign * limit_pct) * 100.0).astype(np.int64)
+    numerator = np.rint((1.0 + sign * np.nan_to_num(limit_pct)) * 100.0).astype(np.int64)
     result = np.full(previous.shape, np.nan, dtype=np.float64)
-    finite = np.isfinite(previous)
+    finite = np.isfinite(previous) & np.isfinite(limit_pct)
     cents = np.floor(previous[finite] * 100.0 + 0.5).astype(np.int64)
     result[finite] = ((cents * numerator[finite] + 50) // 100).astype(np.float64) / 100.0
     return result

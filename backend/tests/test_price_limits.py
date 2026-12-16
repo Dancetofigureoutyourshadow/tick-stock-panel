@@ -17,12 +17,19 @@ from app.indicators import pipeline
 from app.price_limits import (
     numpy_limit_price,
     numpy_price_limit_matrix,
-    polars_is_risk_warning_name,
     polars_limit_price,
     polars_price_limit_pct,
     price_limit_pct,
 )
 from app.strategy import custom_signals
+from tests.st_history_fixtures import write_st_events
+from app.config import settings
+
+
+@pytest.fixture(autouse=True)
+def plugin_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    write_st_events(tmp_path, {"600001.SH": False, "000001.SZ": False})
 
 
 @pytest.fixture(autouse=True)
@@ -81,14 +88,14 @@ def test_polars_and_numpy_price_limit_rules_match():
         "symbol": symbols * len(dates),
         "name": names * len(dates),
     }).with_columns(
-        polars_is_risk_warning_name(pl.col("name")).alias("is_st")
+        pl.lit(True).alias("is_st")
     ).with_columns(
         polars_price_limit_pct(
             pl.col("symbol"), pl.col("date"), pl.col("is_st"),
         ).alias("limit_pct")
     )
     polars_values = panel["limit_pct"].to_numpy().reshape(len(dates), len(symbols))
-    numpy_values = numpy_price_limit_matrix(dates, symbols, names)
+    numpy_values = numpy_price_limit_matrix(dates, symbols, names, is_st=np.ones((len(dates), len(symbols))))
     np.testing.assert_allclose(polars_values, numpy_values)
 
 
@@ -109,6 +116,7 @@ def test_polars_and_numpy_limit_prices_use_identical_half_up_rounding():
 
 
 def test_matrix_uses_date_specific_st_limits_across_change(tmp_path):
+    write_st_events(tmp_path, {"600001.SH": True})
     root = tmp_path / "market"
     rows = [
         (date(2026, 7, 2), 10.0),
@@ -148,6 +156,11 @@ def test_matrix_uses_date_specific_st_limits_across_change(tmp_path):
 
 
 class _InstrumentRepo:
+    def get_st_history(self):
+        from app.risk_warning import get_st_history
+
+        return get_st_history(settings.data_dir)
+
     def get_instruments_asset(self, asset_type: str) -> pl.DataFrame:
         assert asset_type == "stock"
         return pl.DataFrame({
@@ -159,6 +172,7 @@ class _InstrumentRepo:
 
 def test_minute_price_limit_prefers_authoritative_prices_only_today(monkeypatch):
     today = date(2026, 7, 18)
+    write_st_events(settings.data_dir, {"600001.SH": True})
     monkeypatch.setattr(kline, "cn_today", lambda: today)
     current = kline._get_price_limit_info(
         _InstrumentRepo(), "600001.SH", today, "stock", "*ST主板",
@@ -175,6 +189,23 @@ def test_minute_price_limit_prefers_authoritative_prices_only_today(monkeypatch)
         "source": "instrument",
     }
     assert historical == {
+        "rate": 0.05,
+        "limit_up": None,
+        "limit_down": None,
+        "no_limit": False,
+        "source": "rule",
+    }
+
+
+def test_minute_price_limit_uses_dated_status_instead_of_stale_name():
+    trade_date = date(2026, 7, 3)
+    write_st_events(settings.data_dir, {"600001.SH": True})
+
+    info = kline._get_price_limit_info(
+        _InstrumentRepo(), "600001.SH", trade_date, "stock", "普通简称",
+    )
+
+    assert info == {
         "rate": 0.05,
         "limit_up": None,
         "limit_down": None,

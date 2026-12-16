@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures as _cf
 import logging
+from datetime import date
 
 from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.data import invalidate_storage_cache
 from app.jobs import daily_pipeline
@@ -128,6 +130,39 @@ async def run_adj_factor_now(request: Request) -> dict:
         repo,
         getattr(request.app.state, "quote_service", None),
         lambda progress: (lambda: daily_pipeline.run_adj_factor_sync(repo, capset, on_progress=progress)),
+    )
+
+
+class StSyncIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start_date: date | None = None
+    end_date: date | None = None
+    symbols: list[str] | None = Field(default=None, min_length=1, max_length=10000)
+
+
+@router.post("/st/run")
+async def run_st_now(request: Request, body: StSyncIn | None = None) -> dict:
+    """ST-only synchronization; management session, same single-flight job slot."""
+    from app.data_providers import custom
+    from app.services import preferences, st_sync
+
+    body = body or StSyncIn()
+    try:
+        st_sync.validate_range(body.start_date, body.end_date)
+        if body.symbols is not None:
+            st_sync.resolve_symbols(request.app.state.repo.store.data_dir, body.symbols)
+        provider = preferences.get_st_data_provider()
+        if not custom.provider_has_dataset(provider, "st_history"):
+            raise ValueError(f"ST 历史能力不可用：{provider} 未就绪")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return await _submit_job(
+        request.app.state.repo,
+        getattr(request.app.state, "quote_service", None),
+        lambda progress: lambda: daily_pipeline.run_st_sync(
+            request.app.state.repo, body.start_date, body.end_date,
+            symbols=body.symbols, on_progress=progress,
+        ),
     )
 
 

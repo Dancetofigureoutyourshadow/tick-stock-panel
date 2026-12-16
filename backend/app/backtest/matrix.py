@@ -11,10 +11,10 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -54,9 +54,7 @@ from tivelo_backtest.research.matrix import (  # noqa: F401
     _signal_code_matrix,
     _timestamp_int64,
     _tradable_matrix,
-    encode_panel_matrix,
     make_signal_matrix,
-    slice_market_data_matrix,
     slice_signal_matrix,
     validate_signal_matrix,
 )
@@ -105,16 +103,14 @@ from tivelo_backtest.research.matrix_selection import (
 from app.backtest.dynamic_daily import REPLAY_SCALE, current_replay
 from app.backtest.shared_research import HAS_SHARED_RESEARCH
 from app.price_limits import (
-    numpy_gem_pre_registration_vector,
-    numpy_limit_pct_for_date,
-    numpy_limit_pct_vectors,
     numpy_limit_price,
     parse_listing_date,
     write_numpy_price_limit_matrix,
 )
+from app.risk_warning import STATUS_COLUMNS, get_st_history, history_signature, matrix_st_status
 
 # Price-limit rules are baked into the mmap fields and lock arrays.
-_DIRECT_MATRIX_LOADER_VERSION = 7
+_DIRECT_MATRIX_LOADER_VERSION = 8
 _MATRIX_AXIS_INDEX_VERSION = 1
 _ARROW_BATCH_SIZE = 131_072
 _MATRIX_DISK_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
@@ -147,14 +143,91 @@ class MatrixCacheProfile:
     generation: str = "default"
 
 
+@dataclass(frozen=True)
+class _DatedMarketDataMatrix(MarketDataMatrix):
+    st_history_signature: tuple | None = None
+
+
+def _gate_unknown_limit_rule(tradable, trading_dates, symbols, is_st):
+    """Unknown ST cannot turn a historical stock into a freely tradable asset."""
+    from app.price_limits import GEM_20PCT_LIMIT_START_DATE, MAIN_BOARD_ST_LIMIT_CHANGE_DATE, board_limit_pct
+
+    main = np.array([len(str(symbol).split(".")[0]) == 6 and str(symbol)[:6].isdigit()
+                     and str(symbol).startswith(("60", "00"))
+                     and board_limit_pct(str(symbol)) == 0.1 for symbol in symbols])
+    gem = np.array([str(symbol).startswith(("300", "301", "302")) and not str(symbol).endswith(".BJ") for symbol in symbols])
+    for row, day in enumerate(trading_dates):
+        if day >= MAIN_BOARD_ST_LIMIT_CHANGE_DATE:
+            continue
+        dependent = main | gem if day < GEM_20PCT_LIMIT_START_DATE else main
+        tradable[row, dependent & ~np.isfinite(is_st[row])] = 0
+
+
+def _dated_matrix_status(trading_dates, symbols, *, data_dir=None, out=None, non_stock=False):
+    from app.config import settings
+
+    root = data_dir if data_dir is not None else settings.data_dir
+    axes = SimpleNamespace(shape=(len(trading_dates), len(symbols)),
+                           timestamp_labels=tuple(str(day) for day in trading_dates), symbols=tuple(symbols))
+    if non_stock:
+        result = out if out is not None else {name: np.empty(axes.shape, dtype=np.float32) for name in STATUS_COLUMNS}
+        for values in result.values():
+            values.fill(0)
+    else:
+        result = matrix_st_status(axes, get_st_history(root), out=out)
+    return result, history_signature(root)
+
+
+def _with_market_status(market, data_dir, *, non_stock=False, price_limits=False) -> MarketDataMatrix:
+    days = [date.fromisoformat(label[:10]) for label in market.timestamp_labels]
+    status, signature = _dated_matrix_status(days, market.symbols, data_dir=data_dir, non_stock=non_stock)
+    valid = np.isfinite(market.close)
+    for values in status.values():
+        values[~valid] = np.nan
+    tradable = market.tradable.copy()
+    _gate_unknown_limit_rule(tradable, days, market.symbols, status["is_st"])
+    if price_limits:
+        status["price_limit_pct"] = write_numpy_price_limit_matrix(
+            np.empty(market.shape, dtype=np.float32), days, market.symbols, market.names,
+            valid=valid, is_st=status["is_st"],
+        )
+    _make_read_only(tradable, *status.values())
+    return _DatedMarketDataMatrix(**{
+        **vars(market), "tradable": tradable, "st_history_signature": signature,
+        "fields": MappingProxyType({**market.fields, **status}),
+    })
+
+
 def build_market_data_matrix(
     panel: pl.DataFrame,
     *,
     field_columns: set[str] | frozenset[str] | None = None,
+    data_dir: Path | None = None,
 ) -> MarketDataMatrix:
-    return _matrix.build_market_data_matrix(
-        panel, field_columns=field_columns,price_limit_provider=write_numpy_price_limit_matrix,
+    wanted = set(field_columns or ())
+    if "raw_close" in wanted and {LEGACY_PRICE_SCALE, REPLAY_SCALE}.intersection(panel.columns):
+        if "raw_close" not in panel.columns or not panel["raw_close"].dtype.is_numeric():
+            raise ValueError("复权回测缺少 raw_close，不能用复权 close 代替原始价格")
+    market = _matrix.build_market_data_matrix(panel, field_columns=wanted - {"price_limit_pct", *STATUS_COLUMNS})
+    return _with_market_status(
+        market, data_dir, price_limits="price_limit_pct" in wanted,
+        non_stock="asset_type" in panel.columns and (panel["asset_type"] != "stock").all(),
     )
+
+
+def encode_panel_matrix(
+    panel: pl.DataFrame, *, entry_signal_ids=None, exit_signal_ids=None, extra_fields=(),
+    data_dir: Path | None = None, asset_type: str = "stock",
+) -> PanelMatrixEncoding:
+    encoding = _matrix.encode_panel_matrix(
+        panel, entry_signal_ids=entry_signal_ids, exit_signal_ids=exit_signal_ids, extra_fields=extra_fields,
+    )
+    return replace(encoding, market=_with_market_status(encoding.market, data_dir, non_stock=asset_type != "stock"))
+
+
+def slice_market_data_matrix(market: MarketDataMatrix, start: int, stop: int) -> MarketDataMatrix:
+    sliced = _matrix.slice_market_data_matrix(market, start, stop)
+    return _DatedMarketDataMatrix(**vars(sliced), st_history_signature=getattr(market, "st_history_signature", None))
 
 
 def load_market_data_matrix_from_daily_panel(
@@ -165,13 +238,14 @@ def load_market_data_matrix_from_daily_panel(
     field_columns: set[str],
     instruments: pl.DataFrame,
     cancel_event: threading.Event | None = None,
+    data_dir: Path | None = None,
 ) -> MarketDataMatrix:
     """Build with the same daily scanner, field projection and limit masks as Parquet."""
     dataset = pads.dataset(panel.to_arrow())
     _validate_matrix_dataset_schema(dataset)
     return _build_market_data_matrix_from_dataset(
         dataset, start, end, _normalize_matrix_cache_fields(field_columns), None, instruments,
-        batch_size=_ARROW_BATCH_SIZE, cache_status="none", cancel_event=cancel_event,
+        batch_size=_ARROW_BATCH_SIZE, cache_status="none", cancel_event=cancel_event, data_dir=data_dir,
     )
 
 
@@ -192,6 +266,7 @@ def load_market_data_matrix_from_parquet(
     profile_generation: str = "default",
     source_generation: str | None = None,
     cancel_event: threading.Event | None = None,
+    require_raw_close: bool = False,
 ) -> MarketDataMatrix:
     """Load a daily market matrix, reusing a covering read-only mmap when possible."""
     _raise_if_matrix_cancelled(cancel_event)
@@ -227,7 +302,7 @@ def load_market_data_matrix_from_parquet(
         and {"limit_up", "limit_down"}.intersection(instruments.columns)
     ):
         instruments = instruments.with_columns(pl.lit(available_end).alias("as_of"))
-    instrument_fingerprint = _instrument_fingerprint(instruments).hex()
+    instrument_fingerprint = _instrument_fingerprint(instruments).hex() + repr(history_signature(root.parent))
 
     partitioning = pads.partitioning(
         pa.schema([("date", pa.date32())]),
@@ -239,6 +314,10 @@ def load_market_data_matrix_from_parquet(
         partitioning=partitioning,
     )
     _validate_matrix_dataset_schema(dataset)
+    if require_raw_close and "raw_close" not in dataset.schema.names:
+        # Check the source before a cache hit or the live-quote compatibility
+        # fallback can copy an adjusted close into the exchange-price field.
+        raise ValueError("后复权回测源数据缺少 raw_close，请先同步原始日线并重算指标")
 
     if cache_root is None:
         return _build_market_data_matrix_from_dataset(
@@ -250,6 +329,8 @@ def load_market_data_matrix_from_parquet(
             instruments,
             batch_size=batch_size,
             cache_status="disabled",
+            data_dir=root.parent,
+            non_stock=root.name in {"kline_etf_enriched", "kline_index_enriched"},
             cancel_event=cancel_event,
         )
 
@@ -370,7 +451,7 @@ def _normalize_matrix_cache_fields(
         "signal_limit_up",
         "signal_limit_down",
     }
-    return frozenset(str(name) for name in field_columns if str(name) not in ignored)
+    return frozenset({str(name) for name in field_columns if str(name) not in ignored} | set(STATUS_COLUMNS))
 
 
 def _normalize_symbol_request(symbols: list[str] | None) -> tuple[str, ...] | None:
@@ -401,12 +482,12 @@ def _resolve_matrix_storage_fields(
     parquet_fields = sorted(
         name
         for name in wanted_fields
-        if name != "price_limit_pct"
+        if name not in {"price_limit_pct", *STATUS_COLUMNS}
         and name in available
         and _arrow_numeric(dataset.schema.field(name).type)
     )
     instrument_columns = set(instruments.columns) if instruments is not None else set()
-    matrix_fields = set(parquet_fields)
+    matrix_fields = set(parquet_fields) | set(STATUS_COLUMNS)
     vector_fields = {
         name
         for name in ("total_shares", "float_shares")
@@ -439,6 +520,8 @@ def _build_market_data_matrix_from_dataset(
     *,
     batch_size: int,
     cache_status: str,
+    data_dir: Path | None = None,
+    non_stock: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> MarketDataMatrix:
     _raise_if_matrix_cancelled(cancel_event)
@@ -492,6 +575,10 @@ def _build_market_data_matrix_from_dataset(
         parquet_fields=parquet_fields,
         vector_fields=vector_fields,
     )
+    _, status_signature = _dated_matrix_status(
+        actual_dates, actual_symbols, data_dir=data_dir, non_stock=non_stock,
+        out={name: fields[name] for name in STATUS_COLUMNS},
+    )
     if "price_limit_pct" in fields:
         write_numpy_price_limit_matrix(
             fields["price_limit_pct"],
@@ -499,6 +586,7 @@ def _build_market_data_matrix_from_dataset(
             actual_symbols,
             names,
             valid=seen,
+            is_st=fields["is_st"],
         )
     for name in vector_fields:
         fields[name] = np.where(seen, fields[name], np.nan).astype(np.float32, copy=False)
@@ -509,6 +597,7 @@ def _build_market_data_matrix_from_dataset(
         arrays["close"],
         arrays["volume"],
     )
+    _gate_unknown_limit_rule(tradable, actual_dates, actual_symbols, fields["is_st"])
     raw_close = fields.get("raw_close", arrays["close"])
     limit_up_locked, limit_down_locked = _limit_lock_matrices(
         arrays["close"],
@@ -518,6 +607,7 @@ def _build_market_data_matrix_from_dataset(
         actual_symbols,
         names,
         latest_limits,
+        is_st=fields["is_st"],
     )
     timestamps, session_ids = _matrix_time_axes(actual_dates)
     _make_read_only(
@@ -529,7 +619,7 @@ def _build_market_data_matrix_from_dataset(
         limit_down_locked,
         *fields.values(),
     )
-    return MarketDataMatrix(
+    return _DatedMarketDataMatrix(
         timestamps=timestamps,
         timestamp_labels=tuple(value.isoformat() for value in actual_dates),
         session_ids=session_ids,
@@ -544,6 +634,7 @@ def _build_market_data_matrix_from_dataset(
         limit_up_locked=limit_up_locked,
         limit_down_locked=limit_down_locked,
         fields=MappingProxyType(fields),
+        st_history_signature=status_signature,
         cache_status=cache_status,
     )
 
@@ -650,6 +741,11 @@ def _build_market_data_matrix_cache_from_dataset(
             parquet_fields=parquet_fields,
             vector_fields=vector_fields,
         )
+        _, status_signature = _dated_matrix_status(
+            actual_dates, actual_symbols, data_dir=root.parent,
+            non_stock=root.name in {"kline_etf_enriched", "kline_index_enriched"},
+            out={name: fields[name] for name in STATUS_COLUMNS},
+        )
         _mask_unseen_staging_fields(fields, seen)
         _raise_if_matrix_cancelled(cancel_event)
         if "price_limit_pct" in fields:
@@ -659,6 +755,7 @@ def _build_market_data_matrix_cache_from_dataset(
                 actual_symbols,
                 names,
                 valid=seen,
+                is_st=fields["is_st"],
             )
         _write_tradable_matrix(
             arrays["tradable"],
@@ -668,6 +765,7 @@ def _build_market_data_matrix_cache_from_dataset(
             arrays["close"],
             arrays["volume"],
         )
+        _gate_unknown_limit_rule(arrays["tradable"], actual_dates, actual_symbols, fields["is_st"])
         _limit_lock_matrices(
             arrays["close"],
             fields.get("raw_close", arrays["close"]),
@@ -676,6 +774,7 @@ def _build_market_data_matrix_cache_from_dataset(
             actual_symbols,
             names,
             latest_limits,
+            is_st=fields["is_st"],
             out_up=arrays["limit_up_locked"],
             out_down=arrays["limit_down_locked"],
         )
@@ -702,6 +801,7 @@ def _build_market_data_matrix_cache_from_dataset(
             "symbols_request": None if symbols is None else list(symbols),
             "source_partitions": dict(source_partitions),
             "instrument_fingerprint": instrument_fingerprint,
+            "st_history_signature": list(status_signature),
             "profile_generation": str(profile_generation),
             "source_generation": source_generation,
             "build_timing_ms": timing_ms,
@@ -1254,7 +1354,7 @@ def _load_market_data_matrix_cache(
     }
     _make_read_only(*fields.values())
     os.utime(path, None)
-    return MarketDataMatrix(
+    return _DatedMarketDataMatrix(
         timestamps=arrays["timestamps"],
         timestamp_labels=tuple(str(value) for value in manifest["timestamp_labels"]),
         session_ids=arrays["session_ids"],
@@ -1269,6 +1369,7 @@ def _load_market_data_matrix_cache(
         limit_up_locked=arrays["limit_up_locked"],
         limit_down_locked=arrays["limit_down_locked"],
         fields=MappingProxyType(fields),
+        st_history_signature=tuple(manifest.get("st_history_signature", ())),
         cache_status=cache_status,
         cache_path=str(path),
         cache_lease=_MatrixDiskCacheLease(path),
@@ -1312,7 +1413,7 @@ def _slice_and_project_market_data_matrix(
             values.flags.writeable = False
         projected_values[name] = values
     projected = MappingProxyType(projected_values)
-    return MarketDataMatrix(
+    return _DatedMarketDataMatrix(
         timestamps=sliced.timestamps,
         timestamp_labels=sliced.timestamp_labels,
         session_ids=sliced.session_ids,
@@ -1327,6 +1428,7 @@ def _slice_and_project_market_data_matrix(
         limit_up_locked=sliced.limit_up_locked,
         limit_down_locked=sliced.limit_down_locked,
         fields=projected,
+        st_history_signature=getattr(sliced, "st_history_signature", None),
         cache_status=sliced.cache_status,
         cache_path=sliced.cache_path,
         cache_lease=sliced.cache_lease,
@@ -1686,6 +1788,7 @@ def _limit_lock_matrices(
     names: list[str],
     latest_limits: Mapping[str, np.ndarray],
     *,
+    is_st: np.ndarray | None = None,
     out_up: np.ndarray | None = None,
     out_down: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1698,8 +1801,8 @@ def _limit_lock_matrices(
         raise ValueError("price-limit date axis mismatch")
     up_locked.fill(0)
     down_locked.fill(0)
-    legacy_pct, current_pct = numpy_limit_pct_vectors(symbols, names)
-    pre_gem_pct = numpy_gem_pre_registration_vector(symbols, legacy_pct, names)
+    # Allocate only one row of rates; status already occupies the dated matrix.
+    rate_row = np.empty((1, shape[1]), dtype=np.float32)
 
     previous_close = np.full(shape[1], np.nan, dtype=np.float64)
     previous_raw = np.full(shape[1], np.nan, dtype=np.float64)
@@ -1709,9 +1812,10 @@ def _limit_lock_matrices(
     latest_up = latest_limits["limit_up"]
     latest_down = latest_limits["limit_down"]
     for time_id, trading_date in enumerate(trading_dates):
-        limit_pct = numpy_limit_pct_for_date(
-            trading_date, pre_gem_pct, legacy_pct, current_pct,
-        )
+        limit_pct = write_numpy_price_limit_matrix(
+            rate_row, [trading_date], symbols, names,
+            is_st=is_st[time_id:time_id + 1] if is_st is not None else None,
+        )[0]
         present = seen[time_id]
         current_close = close[time_id].astype(np.float64, copy=False)
         current_raw = raw_close[time_id].astype(np.float64, copy=False)
@@ -1758,10 +1862,10 @@ def _limit_lock_matrices(
                 up_price = np.where(use_up, latest_up, up_price)
                 down_price = np.where(use_down, latest_down, down_price)
             up_locked[time_id, valid] = (
-                current_raw[valid] >= up_price[valid] - 0.005
+                np.isfinite(up_price[valid]) & (current_raw[valid] >= up_price[valid] - 0.005)
             ).astype(np.uint8)
             down_locked[time_id, valid] = (
-                current_raw[valid] <= down_price[valid] + 0.005
+                np.isfinite(down_price[valid]) & (current_raw[valid] <= down_price[valid] + 0.005)
             ).astype(np.uint8)
 
         previous_close[present] = current_close[present]
@@ -1802,6 +1906,8 @@ def build_market_matrix(
     *,
     entry_delay_bars: int = 0,
     exit_delay_bars: int = 0,
+    data_dir: Path | None = None,
+    asset_type: str = "stock",
     entry_signal_ids: list[str] | None = None,
     exit_signal_ids: list[str] | None = None,
     minute_exit_trigger: bool = False,
@@ -1810,7 +1916,7 @@ def build_market_matrix(
     if panel.is_empty():
         raise ValueError("cannot build MarketMatrix from an empty panel")
     encoding = encode_panel_matrix(
-        panel,
+        panel, data_dir=data_dir, asset_type=asset_type,
         entry_signal_ids=entry_signal_ids,
         exit_signal_ids=exit_signal_ids,
     )
@@ -1934,7 +2040,7 @@ def _market_array_fields() -> tuple[str, ...]:
 
 def _writable_market_copy(market: MarketDataMatrix) -> MarketDataMatrix:
     fields = {name: np.array(values, copy=True) for name, values in market.fields.items()}
-    return MarketDataMatrix(
+    return _DatedMarketDataMatrix(
         timestamps=np.array(market.timestamps, copy=True),
         timestamp_labels=market.timestamp_labels,
         session_ids=np.array(market.session_ids, copy=True),
@@ -1949,6 +2055,7 @@ def _writable_market_copy(market: MarketDataMatrix) -> MarketDataMatrix:
         limit_up_locked=np.array(market.limit_up_locked, copy=True),
         limit_down_locked=np.array(market.limit_down_locked, copy=True),
         fields=MappingProxyType(fields),
+        st_history_signature=getattr(market, "st_history_signature", None),
     )
 
 
@@ -1960,7 +2067,7 @@ def _readonly_view(values: np.ndarray) -> np.ndarray:
 
 def _readonly_market_view(market: MarketDataMatrix) -> MarketDataMatrix:
     fields = {name: _readonly_view(values) for name, values in market.fields.items()}
-    return MarketDataMatrix(
+    return _DatedMarketDataMatrix(
         timestamps=_readonly_view(market.timestamps),
         timestamp_labels=market.timestamp_labels,
         session_ids=_readonly_view(market.session_ids),
@@ -1975,6 +2082,7 @@ def _readonly_market_view(market: MarketDataMatrix) -> MarketDataMatrix:
         limit_up_locked=_readonly_view(market.limit_up_locked),
         limit_down_locked=_readonly_view(market.limit_down_locked),
         fields=MappingProxyType(fields),
+        st_history_signature=getattr(market, "st_history_signature", None),
     )
 
 
@@ -2027,7 +2135,7 @@ def _append_market_row(
     latest_label = latest.timestamp_labels[0]
     same_session = latest_label[:10] == market.timestamp_labels[-1][:10]
     next_session = int(market.session_ids[-1]) if same_session else int(market.session_ids[-1]) + 1
-    return MarketDataMatrix(
+    return _DatedMarketDataMatrix(
         timestamps=np.concatenate([market.timestamps, latest.timestamps[:1]]),
         timestamp_labels=(*market.timestamp_labels, latest_label),
         session_ids=np.concatenate([
@@ -2037,6 +2145,7 @@ def _append_market_row(
         symbols=market.symbols,
         names=market.names,
         fields=MappingProxyType(fields),
+        st_history_signature=getattr(market, "st_history_signature", None),
         **arrays,
     )
 
@@ -2162,76 +2271,72 @@ class MatrixStrategyPipeline:
         )
 
 
-if HAS_SHARED_RESEARCH:
-    def _use_exchange_price(market, config):
-        # Replay must not silently fall back to adjusted prices on missing quotes.
-        if REPLAY_SCALE not in market.fields:
-            return False
-        if config and config.get("enabled", True):
-            market.field("raw_close")
-        return True
+def _market_history_root(market):
+    from app.config import settings
 
-    def build_pipeline_filter_mask(
-        market: MarketDataMatrix,
-        config: MatrixPipelineConfig,
-    ) -> np.ndarray:
-        return _selection.build_pipeline_filter_mask(
-            market, config, use_raw_prices=_use_exchange_price(market, config.basic_filter),
-            use_historical_st=False,
-        )
+    recorded = getattr(market, "st_history_signature", None)
+    return Path(recorded[0]).parents[2] if recorded else settings.data_dir
 
 
-    def build_basic_filter_mask(market: MarketDataMatrix, config: dict) -> np.ndarray:
-        return _selection.build_basic_filter_mask(
-            market, config, use_raw_prices=_use_exchange_price(market, config),
-            use_historical_st=False,
-        )
+def matrix_security_eligible(market: MarketDataMatrix) -> np.ndarray:
+    """供本地策略读取按日已知的非 ST、非退市状态；未知状态不放行。"""
+    root = _market_history_root(market)
+    signature = history_signature(root)
+    recorded = getattr(market, "st_history_signature", None)
 
-
-    def _build_basic_filter_mask_uncached(market: MarketDataMatrix, config: dict) -> np.ndarray:
-        return _selection._build_basic_filter_mask_uncached(
-            market, config, use_raw_prices=_use_exchange_price(market, config),
-            use_historical_st=False,
-        )
-else:
-    def build_pipeline_filter_mask(
-        market: MarketDataMatrix,
-        config: MatrixPipelineConfig,
-    ) -> np.ndarray:
-        basic_mask = build_basic_filter_mask(market, config.basic_filter)
-        if config.asset_mask is None:
-            return basic_mask
-
-        asset_mask = np.asarray(config.asset_mask, dtype=bool)
-        if asset_mask.shape != (market.shape[1],):
-            raise ValueError("matrix strategy asset mask length does not match market")
-        return _cached_matrix_operation(
-            "pipeline_filter_mask",
-            (basic_mask, asset_mask),
-            {},
-            lambda: basic_mask & asset_mask[None, :],
-        )
-
-
-    def build_basic_filter_mask(market: MarketDataMatrix, config: dict) -> np.ndarray:
-        cache = active_matrix_compute_cache()
-        if cache is None:
-            return _build_basic_filter_mask_uncached(market, config)
-        return cache.get_or_compute(
-            "basic_filter_mask",
-            (),
-            config,
-            lambda: _build_basic_filter_mask_uncached(market, config),
-            key_parts=cache.market_token(market),
-        )
-
-
-    def _build_basic_filter_mask_uncached(market: MarketDataMatrix, config: dict) -> np.ndarray:
-        if not config or not config.get("enabled", True):
-            return np.ones(market.shape, dtype=bool)
-
+    def resolve() -> np.ndarray:
+        status = market.fields
+        if not set(STATUS_COLUMNS) <= status.keys() or (recorded and recorded != signature):
+            status = matrix_st_status(market, get_st_history(root))
         mask = np.ones(market.shape, dtype=bool)
-        close = market.field("raw_close") if REPLAY_SCALE in market.fields else market.close
+        for name in STATUS_COLUMNS:
+            values = status[name]
+            mask &= np.isfinite(values) & (values == 0)
+        return mask
+
+    cache = active_matrix_compute_cache()
+    if cache is None:
+        return resolve()
+    return cache.get_or_compute(
+        "security_eligible", (), {"history": signature}, resolve, key_parts=cache.market_token(market),
+    )
+
+
+def build_pipeline_filter_mask(market: MarketDataMatrix, config: MatrixPipelineConfig) -> np.ndarray:
+    basic_mask = build_basic_filter_mask(market, config.basic_filter)
+    if config.asset_mask is None:
+        return basic_mask
+    asset_mask = np.asarray(config.asset_mask, dtype=bool)
+    if asset_mask.shape != (market.shape[1],):
+        raise ValueError("matrix strategy asset mask length does not match market")
+    return _cached_matrix_operation(
+        "pipeline_filter_mask", (basic_mask, asset_mask), {}, lambda: basic_mask & asset_mask[None, :],
+    )
+
+
+def build_basic_filter_mask(market: MarketDataMatrix, config: dict) -> np.ndarray:
+    cache = active_matrix_compute_cache()
+    if cache is None:
+        return _build_basic_filter_mask_uncached(market, config)
+    signature = history_signature(_market_history_root(market)) if config and config.get("exclude_st") else None
+    return cache.get_or_compute(
+        "basic_filter_mask", (), {"config": config, "st_history": signature},
+        lambda: _build_basic_filter_mask_uncached(market, config), key_parts=cache.market_token(market),
+    )
+
+
+def _build_basic_filter_mask_uncached(market: MarketDataMatrix, config: dict) -> np.ndarray:
+    if not config or not config.get("enabled", True):
+        return np.ones(market.shape, dtype=bool)
+    adjusted = LEGACY_PRICE_SCALE in market.fields or REPLAY_SCALE in market.fields
+    use_raw = adjusted and any(_has_bound(config, prefix) for prefix in ("price", "market_cap", "float_cap"))
+    close = market.field("raw_close") if use_raw else market.close
+    if HAS_SHARED_RESEARCH:
+        mask = _selection._build_basic_filter_mask_uncached(
+            market, {**config, "exclude_st": False}, use_raw_prices=use_raw, use_historical_st=True,
+        )
+    else:
+        mask = np.ones(market.shape, dtype=bool)
         if config.get("price_min") is not None:
             mask &= close >= float(config["price_min"])
         if config.get("price_max") is not None:
@@ -2252,23 +2357,17 @@ else:
             if turnover is not None:
                 _apply_bound(mask, turnover, config, "turnover")
 
-        if config.get("exclude_st"):
-            asset_mask = np.array(
-                [
-                    not any(token in name.upper() for token in ("ST", "*ST", "退"))
-                    for name in market.names
-                ],
-                dtype=bool,
-            )
-            mask &= asset_mask[None, :]
-
         boards = config.get("boards")
         if isinstance(boards, list) and boards:
             board_mask = np.zeros(len(market.symbols), dtype=bool)
             for asset_id, symbol in enumerate(market.symbols):
                 board_mask[asset_id] = _symbol_in_boards(symbol, boards)
             mask &= board_mask[None, :]
-        return mask
+    if use_raw:
+        mask &= np.isfinite(close) & (close > 0)
+    if config.get("exclude_st"):
+        mask &= matrix_security_eligible(market)
+    return mask
 
 
 def build_matrix_score(

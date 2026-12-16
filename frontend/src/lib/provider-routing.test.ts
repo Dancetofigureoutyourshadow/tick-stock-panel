@@ -4,6 +4,7 @@ import { DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
 
 /** 与后端能力注册表同形的路由能力 (id = 数据集名, field = 偏好字段)。 */
 const CAPS: Pick<CapabilityRoute, 'id' | 'field'>[] = [
+  { id: 'st_history', field: 'st_data_provider' },
   { id: 'daily', field: 'daily_data_provider' },
   { id: 'adj_factor', field: 'adj_factor_provider' },
   { id: 'realtime', field: 'realtime_data_provider' },
@@ -14,6 +15,7 @@ const CAPS: Pick<CapabilityRoute, 'id' | 'field'>[] = [
 ]
 
 const ALL_FIELDS: ProviderField[] = [
+  'st_data_provider',
   'daily_data_provider',
   'adj_factor_provider',
   'realtime_data_provider',
@@ -81,8 +83,13 @@ describe('buildProviderRouting', () => {
     expect(Object.keys(routing).sort()).toEqual([...ALL_FIELDS].sort())
   })
 
-  it('默认路由覆盖全部字段且均为 tickflow', () => {
+  it('默认路由覆盖全部字段', () => {
     expect(Object.keys(DEFAULT_ROUTING).sort()).toEqual([...ALL_FIELDS].sort())
-    expect(new Set(Object.values(DEFAULT_ROUTING))).toEqual(new Set(['tickflow']))
+    expect(DEFAULT_ROUTING.st_data_provider).toBe('cninfo_st')
+    expect(Object.fromEntries(
+      Object.entries(DEFAULT_ROUTING).filter(([field]) => field !== 'st_data_provider'),
+    )).toEqual(Object.fromEntries(
+      ALL_FIELDS.filter(field => field !== 'st_data_provider').map(field => [field, 'tickflow']),
+    ))
   })
 })

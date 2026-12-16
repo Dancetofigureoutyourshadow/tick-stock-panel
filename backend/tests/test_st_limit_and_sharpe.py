@@ -33,10 +33,16 @@ MATRIX_STRATEGY = _near_limit_up.MATRIX_STRATEGY
 
 
 @pytest.fixture(autouse=True)
-def _migrated_signal_definitions(monkeypatch):
+def _migrated_signal_definitions(monkeypatch, tmp_path):
     """注入迁移自内置的信号定义 (信号列定义驱动, 不依赖运行目录)。"""
     from tests.signal_seeds import install_pipeline_caches
     install_pipeline_caches(monkeypatch)
+    from app.config import settings
+    from tests.st_history_fixtures import write_st_events
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    write_st_events(tmp_path, {"300001": True, "688001": True, "689001": True,
+        "600001": True, "000001": False, "830001.BJ": True, "600001.SH": False})
 
 
 def test_near_limit_pct_st_only_on_main_board():

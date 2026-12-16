@@ -14,6 +14,7 @@ from app.data_providers import custom as custom_sources
 from app.data_providers.capabilities import CAPABILITY_REGISTRY, build_capability_matrix
 
 DEFAULT_CURRENT = {
+    "st_data_provider": "cninfo_st",
     "daily_data_provider": "tickflow",
     "adj_factor_provider": "tickflow",
     "minute_data_provider": "tickflow",
@@ -40,13 +41,18 @@ def test_registry_covers_all_routing_fields():
     assert sorted(routable) == sorted(DEFAULT_CURRENT)
     assert len(set(routable)) == len(routable)
     assert {c["id"] for c in CAPABILITY_REGISTRY} == {
+        "st_history",
         "realtime", "daily", "minute", "full_minute", "depth5", "adj_factor", "financial",
     }
+    st_history = next(c for c in CAPABILITY_REGISTRY if c["id"] == "st_history")
+    assert st_history["field"] == "st_data_provider"
+    assert st_history["default"] == "cninfo_st"
+    assert st_history["tickflow"] is False
     full_minute = next(c for c in CAPABILITY_REGISTRY if c["id"] == "full_minute")
     assert full_minute["field"] == "full_minute_data_provider"
     assert full_minute["tf_tier"] == "expert"
     for cap in CAPABILITY_REGISTRY:
-        assert cap["default"] == "tickflow"
+        assert cap["default"] == ("cninfo_st" if cap["id"] == "st_history" else "tickflow")
         assert cap["tf_tier"] in ("none", "starter", "pro", "expert")
         assert "follow" not in cap
 
@@ -56,8 +62,13 @@ def test_matrix_without_third_party_sources(monkeypatch):
     _fake_sources(monkeypatch, [])
     matrix = build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert")
     assert matrix["tickflow_tier"] == "expert"
-    assert len(matrix["capabilities"]) == 7
+    assert len(matrix["capabilities"]) == 8
     for cap in matrix["capabilities"]:
+        if cap["id"] == "st_history":
+            assert cap["candidates"] == []
+            assert cap["usable"] is False
+            assert cap["current"] == cap["effective"] == "cninfo_st"
+            continue
         names = [c["name"] for c in cap["candidates"]]
         assert names == ["tickflow"]
         assert cap["candidates"][0]["kind"] == "builtin"
@@ -282,6 +293,7 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
     from app.tickflow import policy
 
     getter_values = {
+            "st_data_provider": "st-src",
         "realtime_data_provider": "rt-src",
         "daily_data_provider": "daily-src",
         "minute_data_provider": "min-src",
@@ -291,6 +303,7 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
         "financial_data_provider": "fin-src",
     }
     getter_names = {
+            "st_data_provider": "get_st_data_provider",
         "realtime_data_provider": "get_realtime_data_provider",
         "daily_data_provider": "get_daily_data_provider",
         "minute_data_provider": "get_minute_data_provider",

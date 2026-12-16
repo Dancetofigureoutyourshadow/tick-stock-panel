@@ -22,7 +22,6 @@ from app.parquet import parquet_glob
 from app.price_limits import (
     DAILY_CANDLE_EVENT_COLUMNS,
     is_no_limit_day,
-    is_risk_warning_name,
     parse_listing_date,
     price_limit_pct,
 )
@@ -370,12 +369,14 @@ def _get_price_limit_info(
     if asset_type == "index":
         return None
 
+    from app.risk_warning import status_for
+
     info: dict = {
         "rate": price_limit_pct(
             symbol,
             trade_date,
             is_risk_warning=(
-                asset_type == "stock" and is_risk_warning_name(instrument_name)
+                status_for(repo, symbol, trade_date) if asset_type == "stock" else False
             ),
         ),
         "limit_up": None,

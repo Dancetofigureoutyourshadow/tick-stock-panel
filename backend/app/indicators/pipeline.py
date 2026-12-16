@@ -42,7 +42,11 @@ from app.price_limits import (
     polars_limit_price,
     polars_price_limit_pct,
 )
-from app.share_capital import apply_historical_float_shares, load_share_history
+from app.share_capital import (
+    apply_historical_float_shares,
+    apply_historical_total_shares,
+    load_share_history,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +121,7 @@ ENRICHED_STORAGE_COLS = [
     "volume", "amount",
     "raw_close", "raw_high", "raw_low",       # 不复权原始价
     "turnover_rate",                           # 依赖当时的 float_shares, 不可回推
+    "total_shares",                            # 当时的总股本(股), 公告日生效; 回测 market.field("total_shares") 读取
     "consecutive_limit_ups",                   # 递推状态, 需从历史 cum_sum
     "consecutive_limit_downs",
     "quote_ts",                                # 行情时间戳(ms): 盘后校验/量比折算/跨天完整性
@@ -206,7 +211,7 @@ ENRICHED_COLUMNS: dict[str, dict[str, str]] = {
     "limit_down_price":       "跌停判定价 (生效价+0.005容差; raw_close<=即跌停)",
     # ── JOIN 列 (由 repository 从 instruments 表补充) ───
     "name":                    "股票名称 (来自 instruments)",
-    "total_shares":            "总股本 (来自 instruments)",
+    "total_shares":            "总股本(股, 公告日生效的历史值; 落盘供回测按日读取, 无历史时降级 instruments 最新值)",
     "float_shares":            "流通股本 (来自 instruments)",
 }
 
@@ -1029,6 +1034,20 @@ def compute_all(
     df = compute_signals(df)
     if instruments is not None and not instruments.is_empty():
         df = compute_limit_signals(df, instruments, historical_shares=historical_shares)
+
+    # 总股本历史列：先取 instruments 快照作为当日基线，再按公告日 asof 解析历史值。
+    # 落盘后回测矩阵从 parquet 读该列 → 策略 market.field("total_shares") 得到按日 PIT 股本，
+    # 消除用当前快照算历史市值的未来函数。无历史事件的股票/日期降级到快照值。
+    if historical_shares is not None and not historical_shares.is_empty():
+        snapshot_total = (
+            instruments.select("symbol", "total_shares")
+            if instruments is not None and "total_shares" in (instruments.columns if instruments is not None else [])
+            else None
+        )
+        if snapshot_total is not None and "total_shares" not in df.columns:
+            df = df.join(snapshot_total.unique(subset=["symbol"]), on="symbol", how="left")
+        if "total_shares" in df.columns:
+            df = apply_historical_total_shares(df, historical_shares, today=cn_today())
 
     # 清理 NaN / Inf
     float_cols = [c for c in df.columns if df[c].dtype.is_float()]

@@ -23,7 +23,11 @@ SOURCE = "cninfo:p_stock2215"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_RECORDS = 10000
 HISTORY_START = "1990-01-01"
-RETAIN_START = "2020-01-01"
+# 保留全历史股本事件：回测需要 2005 起的 PIT 股本（公告日前有效），
+# 旧版 RETAIN_START=2020-01-01 会把 1990-2019 的事件截断，导致历史股本
+# 只能用当前快照回填，形成市值前视。上游本就返回 HISTORY_START 起的全量事件，
+# 这里不再人为丢弃。
+RETAIN_START = HISTORY_START
 
 
 class CNInfoError(RuntimeError):

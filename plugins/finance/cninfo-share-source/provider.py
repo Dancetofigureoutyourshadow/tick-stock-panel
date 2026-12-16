@@ -26,11 +26,15 @@ EVENT_SCHEMA = {
 
 
 def host_schema_version() -> int:
-    try:
-        from app.share_capital import SHARE_EVENT_SCHEMA_VERSION
-    except ImportError:
-        return 0
-    return SHARE_EVENT_SCHEMA_VERSION
+    """宿主通过标准 financial/shares 事件表消费股本，不暴露版本常量。
+
+    历史版本曾要求 SHARE_EVENT_SCHEMA_VERSION==1，但宿主从未定义该常量，
+    导致可用性检查恒为 False、插件被误判不可用。宿主实际以
+    data/financials/shares/part.parquet 的标准列（symbol/period_end/
+    change_date/announce_date/total_shares/float_shares/source）消费事件，
+    只要这些列齐全即可工作，因此改为按真实契约判定。
+    """
+    return SCHEMA_VERSION
 
 
 def availability() -> tuple[bool, str]:

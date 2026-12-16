@@ -1085,9 +1085,9 @@ def _run_tracked(fn, job_label: str) -> bool:
     except JobCancelledError:
         # 已由 terminate() 标记失败(卡死/手动取消), 拉取线程在分块回调处自行退出
         logger.warning("scheduled %s cancelled: job_id=%s", job_label, job_id)
-    except Exception:
+    except Exception as exc:
         logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
-        job_store.fail(job_id, f"scheduled {job_label} failed")
+        job_store.fail(job_id, f"scheduled {job_label} failed: {exc}")
     finally:
         release_run_slot(job_id)
     return succeeded
@@ -1451,6 +1451,33 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         trigger=IntervalTrigger(minutes=60),
         id="reprobe_capabilities",
         misfire_grace_time=600,
+        replace_existing=True,
+    )
+
+    # 盘后: 扶摇估值快照追增量 (PB/PE/PCF → data/ext_data/valuation_hist)。
+    # 存量(2020~2026-11-12)由聚宽因子库重建，其后把每日扶摇当日快照追加到同一序列
+    # (两源同口径，实测接缝 PB/PCF 相等、PE 中位 0.03%)。15:45 在日 K 管道之后；
+    # 仅交易日执行——当日 kline_daily 分区存在即视为交易日，避免周末/节假日写入陈旧值。
+    def _valuation_task():
+        from app.services import valuation_sync
+
+        day = cn_today()
+        if not (settings.data_dir / "kline_daily" / f"date={day.isoformat()}").exists():
+            logger.info("非交易日或当日日K未落盘, 跳过估值增量 date=%s", day)
+            return
+        try:
+            written = valuation_sync.sync_fuyao_valuation()
+            logger.info("盘后估值增量完成: %d 行 → valuation_hist date=%s", written, day)
+        except Exception:
+            # 估值增量失败不得影响主管道/调度器
+            logger.exception("盘后估值增量失败(不影响主管道)")
+
+    scheduler.add_job(
+        _valuation_task,
+        trigger=CronTrigger(day_of_week="mon-fri",
+                            hour=15, minute=45, timezone="Asia/Shanghai"),
+        id="valuation_sync",
+        misfire_grace_time=3600,
         replace_existing=True,
     )
 

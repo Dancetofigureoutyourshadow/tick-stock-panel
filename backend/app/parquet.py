@@ -35,6 +35,7 @@ ENRICHED_STORAGE_SCHEMA: dict[str, pl.DataType] = {
     "raw_high": pl.Float64,
     "raw_low": pl.Float64,
     "turnover_rate": pl.Float64,
+    "total_shares": pl.Float64,   # 公告日生效的历史总股本, 回测按日读取(缺失降级快照)
     "consecutive_limit_ups": pl.UInt32,
     "consecutive_limit_downs": pl.UInt32,
     "quote_ts": pl.Int64,

@@ -156,12 +156,22 @@ def test_only_paid_metadata_can_supply_todays_price_limits(tmp_path, monkeypatch
 
     from app.tickflow import client
 
-    item = {"symbol": "002172.SZ", "name": "澳洋健康", "ext": {
-        "limit_up": 6.50, "limit_down": 5.32, "float_shares": 765140730.0,
-    }}
+    def fetch(exchange, **_kwargs):
+        symbol = {"SH": "600000.SH", "SZ": "002172.SZ", "BJ": "920001.BJ"}[exchange]
+        return [{
+            "symbol": symbol,
+            "name": symbol,
+            "exchange": exchange,
+            "type": "stock",
+            "ext": {
+                "limit_up": 6.50,
+                "limit_down": 5.32,
+                "float_shares": 765140730.0,
+            },
+        }]
     monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: None)
     monkeypatch.setattr(isync, "get_client", lambda: SimpleNamespace(
-        exchanges=SimpleNamespace(get_instruments=lambda *args, **kwargs: [item]),
+        exchanges=SimpleNamespace(get_instruments=fetch),
     ))
     monkeypatch.setattr(client, "current_mode", lambda: mode)
     isync.sync_instruments(tmp_path)

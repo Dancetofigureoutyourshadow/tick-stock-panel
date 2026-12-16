@@ -123,6 +123,10 @@ def _fetch_table(
             logger.debug("sync_%s batch %d/%d: %d records", table, batch_num, total_batches, len(data) if isinstance(data, dict) else 0)
         except Exception as e:
             logger.warning("sync_%s batch %d/%d failed: %s", table, batch_num, total_batches, e)
+            # shares 是事件表且整表替换: 任一批失败都不能写回部分事件 (否则会静默
+            # 丢掉失败批里各股票的历史股本)。fail-closed, 让上层保留旧表。
+            if table == "shares":
+                raise
 
     if not all_records:
         return pl.DataFrame()
@@ -205,8 +209,9 @@ def _sync_history_table_for_symbols(
 ) -> int:
     """历史累积同步: 保留已有各期记录, 仅拉最新期 + 为新标的补全量历史。
 
-    与 shares 同一模式。若改为 latest_only 全量覆盖, 历史各期会在每次同步时
-    被冲掉, 财务因子将永远只有单期快照, 任何回测都是未来函数。
+    仅用于按 (symbol, period_end) 表示各报告期的四张财务报表。若改为
+    latest_only 全量覆盖, 历史各期会在每次同步时被冲掉, 财务因子将永远
+    只有单期快照, 任何回测都是未来函数。shares 是事件表, 见 _sync_one。
     """
     existing = get_financial_df(data_dir, table)
     if existing.is_empty() or not {"symbol", "period_end"} <= set(existing.columns):
@@ -223,6 +228,25 @@ def _sync_history_table_for_symbols(
     latest = _fetch_table(table, current_symbols, capset, latest_only=True)
     merged = _merge_report_history(existing, missing_history, latest)
     return _write_table(table, merged, data_dir)
+
+
+def _sync_one(
+    table: str,
+    symbols: list[str],
+    data_dir: Path,
+    capset: CapabilitySet,
+) -> int:
+    """按表语义选择同步方式。
+
+    shares 是事件表: 主键为 (symbol, change_date, announce_date), provider 的
+    EVENT_SCHEMA 固定 period_end=None, 每次返回全历史事件。因此不能走
+    _merge_report_history (它硬过滤 period_end 非空, 会把事件全部丢掉, 写回 0 行、
+    旧文件原样保留), 必须按 latest_only=False 整表替换。其余四张财务报表是
+    报告期表, 仍按 (symbol, period_end) 历史累积。
+    """
+    if table == "shares":
+        return _sync_table(table, symbols, data_dir, capset, latest_only=False)
+    return _sync_history_table_for_symbols(table, symbols, data_dir, capset)
 
 
 def sync_metrics(data_dir: Path, capset: CapabilitySet) -> int:
@@ -250,9 +274,13 @@ def sync_cash_flow(data_dir: Path, capset: CapabilitySet) -> int:
 
 
 def sync_shares(data_dir: Path, capset: CapabilitySet) -> int:
-    """同步历史股本表。"""
+    """同步历史股本事件表 (全量替换)。
+
+    shares 是事件表 (period_end 恒空, 主键 symbol+change_date+announce_date),
+    provider 每次返回全历史事件, 必须整表替换, 不能按报告期合并或增量补拉。
+    """
     symbols = _get_symbols(data_dir)
-    return _sync_history_table_for_symbols("shares", symbols, data_dir, capset)
+    return _sync_one("shares", symbols, data_dir, capset)
 
 
 def sync_all(data_dir: Path, capset: CapabilitySet) -> dict[str, int]:
@@ -264,9 +292,8 @@ def sync_all(data_dir: Path, capset: CapabilitySet) -> dict[str, int]:
     symbols = _get_symbols(data_dir)
     results: dict[str, int] = {}
     for table in FINANCIAL_TABLES:
-        results[table] = _sync_history_table_for_symbols(
-            table, symbols, data_dir, capset
-        )
+        # shares 事件表走全量替换, 其余报告期表走历史累积 (见 _sync_one)。
+        results[table] = _sync_one(table, symbols, data_dir, capset)
 
     # 同步完成后注册 DuckDB 视图
     _refresh_financials_views(data_dir)
@@ -458,9 +485,8 @@ class FinancialScheduler:
         symbols = _get_symbols(self._data_dir)
         result: dict[str, int] = {}
         for t in FINANCIAL_TABLES:
-            result[t] = _sync_history_table_for_symbols(
-                t, symbols, self._data_dir, self._capset
-            )
+            # shares 事件表全量替换, 其余报告期表历史累积 (与 sync_all 同一口径)。
+            result[t] = _sync_one(t, symbols, self._data_dir, self._capset)
             self._record_sync(t)
         _refresh_financials_views(self._data_dir)
         return result

@@ -8,6 +8,8 @@ Starter+ 盘后可用 quotes.get(universes) 顺便补充 name。
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import polars as pl
@@ -20,6 +22,7 @@ from app.tickflow.client import get_client
 logger = logging.getLogger(__name__)
 
 _EXCHANGES = ["SH", "SZ", "BJ"]
+_FETCH_ATTEMPTS = 3
 
 
 def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> list[dict]:
@@ -45,6 +48,49 @@ def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> l
     return rows
 
 
+def _validate_instruments(rows: list[dict], exchanges: list[str]) -> None:
+    covered, seen = set(), set()
+    for row in rows:
+        symbol = row.get("symbol")
+        if not isinstance(symbol, str) or len(symbol) != 9 or not symbol[:6].isdigit() or symbol[6] != ".":
+            raise ValueError("标的代码无效")
+        exchange = symbol[7:]
+        if exchange not in exchanges or row.get("exchange") != exchange or row.get("type") != "stock":
+            raise ValueError("标的市场或类型与请求不一致")
+        if symbol in seen:
+            raise ValueError("标的代码重复")
+        seen.add(symbol)
+        covered.add(exchange)
+    missing = set(exchanges) - covered
+    if missing:
+        raise ValueError(f"缺少交易所数据: {','.join(sorted(missing))}")
+
+
+def _fetch_complete_instruments(
+    fetch: Callable[[], list[dict]],
+    source: str,
+    exchanges: list[str],
+    *,
+    current_limits: bool = True,
+) -> list[dict]:
+    # SDK 只重试网络错误；空响应、缺失市场和无效数据也必须重试并拒绝发布。
+    for attempt in range(1, _FETCH_ATTEMPTS + 1):
+        try:
+            rows = _flatten_instruments(fetch() or [], current_limits=current_limits)
+            _validate_instruments(rows, exchanges)
+        except Exception as exc:
+            logger.warning("instruments %s 第 %d/%d 次取数失败: %s", source, attempt, _FETCH_ATTEMPTS, exc)
+            if attempt == _FETCH_ATTEMPTS:
+                raise RuntimeError(
+                    f"个股基准表同步失败: {source} 共尝试 {_FETCH_ATTEMPTS} 次后仍未取得完整有效数据；"
+                    "保留原基准表，停止整个任务"
+                ) from exc
+            time.sleep(2 ** (attempt - 1))
+        else:
+            return rows
+    raise AssertionError("unreachable")
+
+
 def _fetch_instruments_via_provider() -> list[dict] | None:
     """若当前日K数据源不是 tickflow 且该 provider 提供 get_instruments, 用它拉标的维表。
 
@@ -63,12 +109,11 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
     provider = custom_sources.get_provider(provider_name)
     if not hasattr(provider, "get_instruments"):
         return None
-    try:
-        items = provider.get_instruments("stock") or []
-    except Exception as e:  # noqa: BLE001
-        logger.warning("provider %s get_instruments 失败: %s", provider_name, e)
-        return None
-    rows = _flatten_instruments(items)
+    rows = _fetch_complete_instruments(
+        lambda: provider.get_instruments("stock"),
+        provider_name,
+        _EXCHANGES,
+    )
     logger.info("instruments via %s: %d stocks", provider_name, len(rows))
     return rows
 
@@ -76,6 +121,7 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
 def sync_instruments(data_dir: Path) -> int:
     """全量同步标的维表 → data/instruments/instruments.parquet。
 
+    三个市场全部成功后才原子替换；重试耗尽抛异常，保留旧表并终止调用任务。
     返回写入的行数。
     """
     all_rows = _fetch_instruments_via_provider()
@@ -86,16 +132,17 @@ def sync_instruments(data_dir: Path) -> int:
         current_limits = tf_client.current_mode() == "api_key"
         all_rows = []
         for ex in _EXCHANGES:
-            try:
-                items = tf.exchanges.get_instruments(ex, instrument_type="stock")
-                if items:
-                    all_rows.extend(_flatten_instruments(items, current_limits=current_limits))
-                    logger.info("instruments %s: %d stocks", ex, len(items))
-            except Exception as e:
-                logger.warning("get_instruments(%s) failed: %s", ex, e)
+            rows = _fetch_complete_instruments(
+                lambda ex=ex: tf.exchanges.get_instruments(ex, instrument_type="stock"),
+                f"tickflow/{ex}",
+                [ex],
+                current_limits=current_limits,
+            )
+            all_rows.extend(rows)
+            logger.info("instruments %s: %d stocks", ex, len(rows))
 
     if not all_rows:
-        return 0
+        raise RuntimeError("个股基准表为空，保留原基准表，停止整个任务")
 
     df = pl.DataFrame(all_rows)
     df = _preserve_instrument_fields(df, data_dir)

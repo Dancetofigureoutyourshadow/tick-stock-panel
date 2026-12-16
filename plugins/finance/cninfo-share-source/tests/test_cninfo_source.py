@@ -116,18 +116,22 @@ def test_empty_is_distinct_from_request_failure(modules):
     assert client.normalize_payload(body([]), "002594.SZ", "1990-01-01", "2026-11-17") == []
 
 
-def test_retains_pre_start_anchor_late_announcements_and_all_recent_versions(modules):
+def test_retains_full_history_without_lookahead(modules):
+    """全历史保留：1990 起事件都留下；公告日晚于变动日的事件不得被提前回填。"""
     client, _ = modules
     events = client.normalize_payload(body([
+        row(VARYDATE="2005-06-30", DECLAREDATE="2005-08-01"),
         row(VARYDATE="2018-06-30", DECLAREDATE="2018-08-01"),
-        row(VARYDATE="2019-06-30", DECLAREDATE="2019-08-01"),
         row(VARYDATE="2019-12-31", DECLAREDATE="2020-04-01"),
         row(), row(DECLAREDATE="2021-02-01", F003N="300000"),
     ]), "002594.SZ", "1990-01-01", "2026-11-17")
     retained = client.retain_history(events)
-    assert len(retained) == 4
-    assert retained[0]["change_date"] == "2019-06-30"
-    assert retained[1]["announce_date"] == "2020-04-01"
+    # 全历史模式：start=1990，所有变动日在 1990 后的事件都应保留
+    assert len(retained) == 5
+    assert retained[0]["change_date"] == "2005-06-30"
+    # 公告日晚于变动日的记录仍原样保留，宿主按 announce_date 判断可用性，不提前泄露
+    late = [e for e in retained if e["change_date"] == "2019-12-31"][0]
+    assert late["announce_date"] == "2020-04-01"
 
 
 def test_request_limits_retry_raw_preservation_and_no_headers_in_cache(modules, tmp_path):

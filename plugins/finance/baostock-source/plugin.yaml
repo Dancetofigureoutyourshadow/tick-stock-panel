@@ -1,0 +1,26 @@
+name: baostock_source
+version: 1.0.1
+plugin_api_version: 1
+display_name: baostock 历史财务与估值
+author: 本地数据源扩展
+runtime: none
+entry: provider:Provider
+check: provider:availability
+requires_app: '>=0.3.24'
+requires_python: '>=3.11'
+requires: [polars, baostock]
+platforms: [any]
+datasets: [financial]
+homepage: https://www.baostock.com/
+homepage_label: baostock 证券宝
+description: |
+  通过 baostock 免费接口提供 2005 年起的 A 股历史估值(peTTM/pbMRQ/pcfNcfTTM)
+  与财务季度数据(pubDate 公告日 / statDate 报告期)。估值字段经 2020 重叠期实测
+  PE/PB 与聚宽因子库零差异; PCF 口径不同(现金流定义)需单独标注。
+  用途: 补齐 data/ext_data/valuation_hist 的 2005-2019 段, 供 082 等估值策略使用。
+usage_notes:
+  - baostock 无需账号, login/logout 即可; 单线程串行请求, 上市全市场约 5400 只 × 15 年较久, 建议按标的/年份增量补。
+  - 估值字段(query_history_k_data_plus 的 peTTM/pbMRQ/pcfNcfTTM)为日频, 与日线同时返回, 天然 PIT。
+  - PE/PB 与聚宽 pb_ratio/pe_ratio 在 2020-06-15 抽样零差异; PCF 现金流口径不同, 补数时需标注来源。
+  - 财务季度数据 query_profit_data/query_cash_flow_data/query_balance_data 带 pubDate(公告日), 可用于 PIT 对齐。
+install_hint: 需要 backend venv 已安装 baostock(pip install baostock); 本插件只读网络数据, 不写用户账户信息。

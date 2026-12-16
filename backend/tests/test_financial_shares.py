@@ -41,41 +41,80 @@ def test_first_share_sync_fetches_complete_history(tmp_path, monkeypatch):
     assert stored["period_end"].to_list() == ["2023-12-31", "2024-06-30"]
 
 
-def test_incremental_share_sync_updates_existing_and_backfills_new_symbols(tmp_path, monkeypatch):
-    _write_instruments(tmp_path, ["600000.SH", "000001.SZ"])
+def test_share_event_table_is_fully_replaced_on_second_sync(tmp_path, monkeypatch):
+    """事件表 (period_end=null) 第二次同步必须整表替换, 不能被报告期合并丢弃。"""
+    _write_instruments(tmp_path, ["000001.SZ"])
     path = tmp_path / "financials" / "shares" / "part.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
+    # 旧事件: 停在 2001 的冻结值 (period_end 恒空, 主键是 change_date/announce_date)
     pl.DataFrame({
-        "symbol": ["600000.SH"],
-        "period_end": ["2024-06-30"],
-        "float_shares": [10.0],
+        "symbol": ["000001.SZ"],
+        "period_end": [None],
+        "change_date": ["2001-06-30"],
+        "announce_date": [None],
+        "total_shares": [1_945_822_149],
+        "float_shares": [1_393_124_764],
     }).write_parquet(path)
     calls: list[tuple[list[str], bool]] = []
 
     def fake_fetch(table, symbols, capset, latest_only=True):
         assert table == "shares"
         calls.append((symbols, latest_only))
-        if latest_only:
-            return pl.DataFrame({
-                "symbol": ["600000.SH"],
-                "period_end": ["2024-06-30"],
-                "float_shares": [11.0],
-            })
         return pl.DataFrame({
             "symbol": ["000001.SZ", "000001.SZ"],
-            "period_end": ["2023-12-31", "2024-06-30"],
-            "float_shares": [20.0, 21.0],
+            "period_end": [None, None],
+            "change_date": ["2003-06-30", "2019-06-30"],
+            "announce_date": ["2003-08-20", "2019-08-31"],
+            "total_shares": [2_000_000_000, 19_405_918_198],
+            "float_shares": [1_500_000_000, 19_405_918_198],
         })
 
     monkeypatch.setattr(financial_sync, "_fetch_table", fake_fetch)
 
     rows = financial_sync.sync_shares(tmp_path, CapabilitySet())
 
-    assert rows == 3
-    assert calls == [(["000001.SZ"], False), (["600000.SH"], True)]
-    stored = pl.read_parquet(path).sort(["symbol", "period_end"])
-    assert stored.filter(pl.col("symbol") == "600000.SH")["float_shares"].to_list() == [11.0]
-    assert stored.filter(pl.col("symbol") == "000001.SZ")["float_shares"].to_list() == [20.0, 21.0]
+    assert rows == 2
+    # 事件表: 一次拉全历史 (latest_only=False), 不做"最新期"增量补拉
+    assert calls == [(["000001.SZ"], False)]
+    stored = pl.read_parquet(path)
+    assert stored.height == 2
+    assert stored["period_end"].to_list() == [None, None]
+    assert stored["announce_date"].to_list() == ["2003-08-20", "2019-08-31"]
+    assert sorted(stored["change_date"].to_list()) == ["2003-06-30", "2019-06-30"]
+    # 旧事件 (2001-06-30) 已被整表替换掉, 不是残留或合并
+    assert "2001-06-30" not in stored["change_date"].to_list()
+
+
+def test_share_sync_provider_failure_keeps_old_event_table(tmp_path, monkeypatch):
+    """单 symbol 请求失败 → 整表 fail-closed, 旧事件表必须原样保留。"""
+    _write_instruments(tmp_path, ["000001.SZ", "600000.SH"])
+    path = tmp_path / "financials" / "shares" / "part.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "period_end": [None],
+        "change_date": ["2001-06-30"],
+        "announce_date": [None],
+        "total_shares": [1_945_822_149],
+        "float_shares": [1_393_124_764],
+    })
+    old.write_parquet(path)
+
+    from app.data_providers import custom as custom_sources
+    from app.services import preferences
+
+    class FailingProvider:
+        def get_financials(self, table, symbols, latest_only=True):
+            raise RuntimeError("600000.SH: 巨潮股本网络请求失败")
+
+    monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: True)
+    monkeypatch.setattr(preferences, "get_financial_provider", lambda: "cninfo_shares")
+    monkeypatch.setattr(custom_sources, "get_provider", lambda _name: FailingProvider())
+
+    rows = financial_sync.sync_shares(tmp_path, CapabilitySet())
+
+    assert rows == 0
+    assert pl.read_parquet(path).equals(old)
 
 
 def test_custom_financial_provider_receives_shares_contract(monkeypatch):
@@ -197,3 +236,31 @@ def test_turnover_keeps_stored_value_when_share_capital_missing(monkeypatch):
     result = pipeline.compute_limit_signals(bars, instruments, needed={"turnover_rate"})
 
     assert result["turnover_rate"].to_list() == pytest.approx([3.2, 0.5])
+
+def test_share_fetch_partial_batch_failure_raises(monkeypatch):
+    """TickFlow 批量路径: 任一批失败都必须抛出, 不能写回部分事件表 (fail-closed)。"""
+    from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
+
+    monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: False)
+    calls = {"n": 0}
+
+    class _Financials:
+        metrics = income = balance_sheet = cash_flow = None
+
+        def shares(self, chunk, latest=True):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {sym: [{"period_end": None, "total_shares": 1}] for sym in chunk}
+            raise RuntimeError("boom on second batch")
+
+    class _TF:
+        financials = _Financials()
+
+    import app.tickflow.client as tf_client
+    monkeypatch.setattr(tf_client, "get_client", lambda: _TF())
+
+    capset = CapabilitySet({Cap.FINANCIAL: CapabilityLimits()})
+    symbols = [f"{i:06d}.SZ" for i in range(150)]  # 两批 (BATCH_SIZE=100)
+
+    with pytest.raises(RuntimeError):
+        financial_sync._fetch_table("shares", symbols, capset, latest_only=False)

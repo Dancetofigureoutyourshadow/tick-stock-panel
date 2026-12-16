@@ -198,6 +198,76 @@ def test_ts_corr_two_series() -> None:
     assert len(values) == 12
 
 
+def test_ts_mad_uses_current_window_mean() -> None:
+    """ts_mad 必须是 mean(|z - mean(z)|) —— 窗口均值在窗口内广播, 不是每根 bar 的 trailing 均值。"""
+    values = _eval("ts_mad(close, 3)")
+    # A 组第 3 行窗口 [10,11,12], 均值 11 → MAD=(1+0+1)/3=2/3
+    # 错误口径 mean(|x - 自身 trailing 均值|) 会给 0.5, 必须区分开
+    assert values[2] == pytest.approx(2 / 3)
+    assert values[2] != pytest.approx(0.5)
+    # B 组第 3 行窗口 [100,90,80], 均值 90 → MAD=(10+0+10)/3=20/3, 不串 A 组
+    assert values[8] == pytest.approx(20 / 3)
+
+
+def test_ts_mad_rejects_null_window_and_short_window() -> None:
+    panel = _panel().with_columns(
+        pl.when(pl.col("date") == date(2026, 1, 2)).then(None).otherwise(pl.col("close")).alias("close")
+    )
+    values = _eval("ts_mad(close, 3)", panel)
+    # 窗口含 null → null (与 ts_mean 的 min_samples 纪律一致); index3 的窗口仍含 index1 的 null
+    assert values[2] is None
+    assert values[3] is None
+    assert values[4] is not None
+    compiled = compile_formula("ts_mad(close, 1)")
+    assert not compiled.ok
+    assert any(error.code == "E004" for error in compiled.errors)
+
+
+def test_ts_ema_matches_ewm_adjust_false() -> None:
+    values = _eval("ts_ema(close, 3)")
+    # span=3 → alpha=0.5, adjust=False: 10 → 10.5 → 11.25
+    assert values[0] is None
+    assert values[1] is None
+    assert values[2] == pytest.approx(11.25)
+    assert values[5] == pytest.approx(14.03125)
+
+
+def test_mad_ema_warmup_and_registration() -> None:
+    assert compile_formula("ts_mad(close, 10)").warmup_bars == 11
+    assert compile_formula("ts_ema(close, 5)").warmup_bars == 51  # EMA 预热按 10×span 保守取
+    assert compile_formula("ts_ema(close, 0)").ok is False
+
+
+def test_ts_argmax_argmin_position_from_today() -> None:
+    """位置算子返回极值距今根数: 0=当日; 并列取最近一次; 不串 symbol。"""
+    values = _eval("ts_argmax(close, 3)")
+    # A 组单调递增: 窗口最大值恒为当日 → 0
+    assert values[2:6].to_list() == [0.0, 0.0, 0.0, 0.0]
+    # B 组单调递减: 最大值在窗口最旧一根 → 2
+    assert values[8:12].to_list() == [2.0, 2.0, 2.0, 2.0]
+
+    lows = _eval("ts_argmin(close, 3)")
+    assert lows[2:6].to_list() == [2.0, 2.0, 2.0, 2.0]
+    assert lows[8:12].to_list() == [0.0, 0.0, 0.0, 0.0]
+
+
+def test_ts_argmax_ties_take_most_recent() -> None:
+    panel = _panel().with_columns(pl.lit(12.0).alias("close"))
+    values = _eval("ts_argmax(close, 3)", panel)
+    # 全部相等 → 最近一次即当日
+    assert values[2] == 0.0
+    assert compile_formula("ts_argmax(close, 7)").warmup_bars == 8
+    assert compile_formula("ts_argmin(close, 1)").ok is False
+
+
+def test_aroon_formulas_compile() -> None:
+    up = compile_formula("100*(25-ts_argmax(high,25))/25")
+    down = compile_formula("100*(25-ts_argmin(low,25))/25")
+    assert up.ok and down.ok
+    assert up.dependencies == frozenset({"high"})
+    assert down.dependencies == frozenset({"low"})
+
+
 # --------------------------------------------------------- 运行期 fail-closed
 
 def test_runtime_missing_column_fails_closed() -> None:

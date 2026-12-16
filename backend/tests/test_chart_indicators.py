@@ -60,7 +60,10 @@ def test_parameterized_mean_has_numeric_null_warmup_and_no_future():
 def test_chart_operators_are_available_only_with_chart_inputs():
     from app.factors.dsl import compile_formula
 
-    assert [error.code for error in compile_formula("ts_ema(close, 3)").errors] == ["E002"]
+    # ts_ema 已作为通用因子算子开放 (与 chart 共用同一实现), 其余 chart-only 算子仍受限
+    assert compile_formula("ts_ema(close, 3)").ok
+    for formula in ("ts_sma(close, 3, 1)", "ts_ema_first(close, 3)", "ts_sma_first(close, 3, 1)"):
+        assert [error.code for error in compile_formula(formula).errors] == ["E002"]
     indicator = definition("EMA(C,N)")
     values = evaluate_frame(indicator, frame(), "daily")["outputs"][0]["values"]
     assert values[2] == pytest.approx(2.25)

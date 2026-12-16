@@ -27,12 +27,16 @@ const TEMPLATES: { label: string; formula: string; note: string }[] = [
   { label: '换手稳定', formula: 'rank(-ts_std(turnover_rate, 20))', note: '换手率波动最低 (筹码稳定)' },
 ]
 
-/** 后端 dsl.OPERATORS 的全部 25 个算子, 按家族分组; name=chip 名, sig=完整签名, desc=中文说明。
+/** 后端 dsl.OPERATORS 的全部 29 个算子, 按家族分组; name=chip 名, sig=完整签名, desc=中文说明。
  *  chips 面板负责点击插入, 速查表负责阅读 — 同一份数据两个视图。 */
 const OPERATOR_GROUPS: { label: string; ops: { name: string; sig: string; desc: string }[] }[] = [
   {
     label: '时序', ops: [
       { name: 'ts_mean', sig: 'ts_mean(x,n)', desc: '滚动均值 · n∈[2,512]' },
+      { name: 'ts_argmax', sig: 'ts_argmax(x,n)', desc: '窗口最大值距今根数 · 0=当日 · 并列取最近' },
+      { name: 'ts_argmin', sig: 'ts_argmin(x,n)', desc: '窗口最小值距今根数 · 0=当日 · 并列取最近' },
+      { name: 'ts_mad', sig: 'ts_mad(x,n)', desc: '平均绝对偏差 · 窗口内以均值为中心' },
+      { name: 'ts_ema', sig: 'ts_ema(x,n)', desc: '指数移动均值 · span=n, adjust=False' },
       { name: 'ts_sum', sig: 'ts_sum(x,n)', desc: '滚动求和 · n∈[2,512]' },
       { name: 'ts_std', sig: 'ts_std(x,n)', desc: '滚动标准差 · n∈[2,512]' },
       { name: 'ts_max', sig: 'ts_max(x,n)', desc: '滚动最大值 · n∈[2,512]' },

@@ -54,6 +54,10 @@ WINSORIZE_K_RANGE = (1.0, 6.0)
 # 算子表: 名 -> (表达式参数个数, 常量参数名元组); 常量参数必须是数字字面量 (E003)。
 OPERATORS: dict[str, tuple[int, tuple[str, ...]]] = {
     "ts_mean": (1, ("n",)),
+    "ts_argmax": (1, ("n",)),
+    "ts_argmin": (1, ("n",)),
+    "ts_mad": (1, ("n",)),
+    "ts_ema": (1, ("n",)),
     "ts_std": (1, ("n",)),
     "ts_sum": (1, ("n",)),
     "ts_max": (1, ("n",)),
@@ -80,7 +84,7 @@ OPERATORS: dict[str, tuple[int, tuple[str, ...]]] = {
     "sqrt": (1, ()),
 }
 TS_OPERATORS = frozenset({
-    "ts_mean", "ts_std", "ts_sum", "ts_max", "ts_min", "ts_delay", "ts_delta",
+    "ts_mean", "ts_argmax", "ts_argmin", "ts_mad", "ts_ema", "ts_std", "ts_sum", "ts_max", "ts_min", "ts_delay", "ts_delta",
     "ts_rank", "ts_zscore", "ts_corr", "ts_cov", "ts_quantile", "decay_linear",
 })
 CROSS_OPERATORS = frozenset({"rank", "zscore", "winsorize"})
@@ -211,6 +215,33 @@ def _rolling_apply(inner: pl.Expr, op: str, n: int, extra: dict[str, float]) -> 
     """对无 over 的内层序列应用窗口逻辑; 返回值同样不挂 over。"""
     if op == "ts_mean":
         return inner.rolling_mean(n, min_samples=n)
+    if op in ("ts_argmax", "ts_argmin"):
+        # 返回窗口内极值距今的根数: 0=当日, n-1=窗口最旧一根; 并列取最近一次。
+        # Aroon 需要「最高/最低价距今多少根」, ts_rank 只给当前值的分位, 无法替代。
+        want_max = op == "ts_argmax"
+
+        def _argpos(window: pl.Series) -> float | None:
+            if window.null_count() or len(window) < n:
+                return None
+            values = window.to_list()
+            extreme = max(values) if want_max else min(values)
+            for offset in range(len(values) - 1, -1, -1):
+                if values[offset] == extreme:
+                    return float(len(values) - 1 - offset)
+            return None
+
+        return inner.rolling_map(_argpos, window_size=n, min_samples=n)
+    if op == "ts_mad":
+        # 当前窗口均值是在窗口内广播的常量: mean(|z - mean(z)|)。
+        # 不能写成 rolling_mean(abs(x - rolling_mean(x,n)),n) —— 后者每根 bar
+        # 用的是各自 trailing 均值, 是另一个统计量 (聚宽 CCI 分母口径)。
+        def _mad(window: pl.Series) -> float | None:
+            if window.null_count() or len(window) < n:
+                return None
+            center = window.mean()
+            return float((window - center).abs().mean())
+
+        return inner.rolling_map(_mad, window_size=n, min_samples=n)
     if op == "ts_ema":
         return inner.ewm_mean(span=n, adjust=False, min_samples=n)
     if op == "ts_sma":

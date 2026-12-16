@@ -2,19 +2,23 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it } from 'vitest'
-import { MarkdownRenderer } from './MarkdownRenderer'
+import { MarkdownRenderer, type StockLinkContext } from './MarkdownRenderer'
 
 let cleanup = async () => {}
 afterEach(async () => { await cleanup() })
 
-async function renderToHtml(content: string): Promise<string> {
+async function renderToHost(content: string, stockCtx?: StockLinkContext): Promise<HTMLElement> {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const host = document.createElement('div')
   document.body.appendChild(host)
   const root = createRoot(host)
   cleanup = async () => { await act(async () => root.unmount()); host.remove() }
-  await act(async () => root.render(<MarkdownRenderer content={content} />))
-  return host.innerHTML
+  await act(async () => root.render(<MarkdownRenderer content={content} stockCtx={stockCtx} />))
+  return host
+}
+
+async function renderToHtml(content: string, stockCtx?: StockLinkContext): Promise<string> {
+  return (await renderToHost(content, stockCtx)).innerHTML
 }
 
 it('colors signed pct and limit words red-up/green-down (A股口径)', async () => {
@@ -115,4 +119,44 @@ it('narrow tables (<=4 cols) keep fixed layout with breakable cells', async () =
   expect(html).toContain('table-fixed')
   expect(html).toContain('break-words')
   expect(html).not.toContain('overflow-x-auto')
+})
+
+it('without stockCtx keeps {stock:...} tags as plain text', async () => {
+  const html = await renderToHtml('贵州茅台 {stock:600519.SH|贵州茅台} 涨停。')
+  expect(html).not.toContain('<button')
+  expect(html).toContain('{stock:600519.SH|贵州茅台}')
+})
+
+it('renders a stock tag as a clickable chip', async () => {
+  const clicks: Array<[string, string | undefined]> = []
+  const host = await renderToHost('金健米业{stock:600127.SH|金健米业}封板', {
+    onClick: (symbol, name) => clicks.push([symbol, name]),
+  })
+  const chip = host.querySelector('button')!
+  expect(chip.textContent).toBe('金健米业(600127.SH)')
+  await act(async () => chip.click())
+  expect(clicks).toEqual([['600127.SH', '金健米业']])
+})
+
+it('works inside bold text and list items', async () => {
+  const host = await renderToHost(
+    '- **{stock:600519.SH|贵州茅台}** 龙头\n- {stock:000001.SZ|平安银行}',
+    { onClick: () => {} },
+  )
+  const chips = Array.from(host.querySelectorAll('button')).map(button => button.textContent)
+  expect(chips).toContain('贵州茅台(600519.SH)')
+  expect(chips).toContain('平安银行(000001.SZ)')
+})
+
+it('keeps stock tag pipes inside table cells', async () => {
+  const host = await renderToHost(
+    '| 板块 | 龙头 | 子标的 |\n|---|---|---|\n' +
+    '| 稀土 | {stock:920505.BJ|九菱科技} +29.96% |{stock:600111.SH|北方稀土} 37.95 亿 |',
+    { onClick: () => {} },
+  )
+  expect(host.querySelectorAll('th').length).toBe(3)
+  const cells = host.querySelectorAll('tbody tr:first-child td')
+  expect(cells[1].querySelector('button')?.textContent).toBe('九菱科技(920505.BJ)')
+  expect(cells[2].querySelector('button')?.textContent).toBe('北方稀土(600111.SH)')
+  expect(host.textContent).not.toContain('{stock:')
 })

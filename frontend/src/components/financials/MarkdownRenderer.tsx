@@ -21,9 +21,57 @@ import { Fragment, type ReactNode } from 'react'
  * 不追求完整 GFM,只覆盖 AI 报告会产出的结构。
  */
 
+export interface StockLinkContext {
+  onClick: (symbol: string, name?: string) => void
+}
+
+const STOCK_TAG_RE = /\{stock:\s*([0-9]{6}(?:\.[A-Za-z]{2})?)\s*(?:\|([^}|]*))?\s*\}/g
+
+function StockChip({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="mx-0.5 inline rounded px-0.5 font-medium text-accent underline decoration-dotted underline-offset-2 transition-colors hover:bg-accent/10 hover:decoration-solid focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+    >
+      {label}
+    </button>
+  )
+}
+
+function renderStockTags(text: string, keyBase: string, ctx: StockLinkContext): ReactNode[] | null {
+  if (!text.includes('{stock:')) return null
+  const nodes: ReactNode[] = []
+  let last = 0
+  let idx = 0
+  let match: RegExpExecArray | null
+  STOCK_TAG_RE.lastIndex = 0
+  while ((match = STOCK_TAG_RE.exec(text)) !== null) {
+    if (match.index > last) {
+      nodes.push(<Fragment key={`${keyBase}-st-t-${idx}`}>{text.slice(last, match.index)}</Fragment>)
+    }
+    const symbol = match[1].toUpperCase()
+    const name = (match[2] ?? '').trim()
+    const label = name ? `${name}(${symbol})` : symbol
+    nodes.push(
+      <StockChip
+        key={`${keyBase}-st-chip-${idx}`}
+        label={label}
+        onClick={() => ctx.onClick(symbol, name || undefined)}
+      />,
+    )
+    last = match.index + match[0].length
+    idx++
+  }
+  if (last < text.length) {
+    nodes.push(<Fragment key={`${keyBase}-st-end`}>{text.slice(last)}</Fragment>)
+  }
+  return nodes
+}
+
 // ===== 行内格式:加粗 / 行内代码 / 涨跌语义 token =====
 
-function renderInline(text: string, keyBase: string): ReactNode[] {
+function renderInline(text: string, keyBase: string, stockCtx?: StockLinkContext): ReactNode[] {
   const nodes: ReactNode[] = []
   // 涨跌语义 token: 带符号百分比/涨跌停词/方向词/金额数字。词表有意收窄 —
   // 只染有明确方向或语义的片段, 避免整段文字变成圣诞树; 无符号百分比
@@ -33,12 +81,16 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
   let m: RegExpExecArray | null
   let i = 0
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) nodes.push(<Fragment key={`${keyBase}-t-${i}`}>{text.slice(last, m.index)}</Fragment>)
+    if (m.index > last) {
+      const plain = text.slice(last, m.index)
+      const tagged = stockCtx ? renderStockTags(plain, `${keyBase}-t-${i}`, stockCtx) : null
+      nodes.push(<Fragment key={`${keyBase}-t-${i}`}>{tagged ?? plain}</Fragment>)
+    }
     if (m[1]) {
       // 加粗; 内容递归渲染, 让 **+2.35%** 这类嵌套 token 也拿到语义色
       nodes.push(
         <strong key={`${keyBase}-b-${i}`} className="font-semibold text-foreground">
-          {renderInline(m[2], `${keyBase}-b-${i}`)}
+          {renderInline(m[2], `${keyBase}-b-${i}`, stockCtx)}
         </strong>,
       )
     } else if (m[3]) {
@@ -79,7 +131,7 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
       nodes.push(safe ? (
         <a key={`${keyBase}-a-${i}`} href={m[11]} target="_blank" rel="noopener noreferrer"
           className="break-words text-accent underline underline-offset-2 hover:decoration-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
-          {renderInline(m[10], `${keyBase}-a-${i}`)}
+          {renderInline(m[10], `${keyBase}-a-${i}`, stockCtx)}
         </a>
       ) : <Fragment key={`${keyBase}-a-${i}`}>{m[9]}</Fragment>)
     } else {
@@ -93,7 +145,11 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
     last = m.index + m[0].length
     i++
   }
-  if (last < text.length) nodes.push(<Fragment key={`${keyBase}-t-end`}>{text.slice(last)}</Fragment>)
+  if (last < text.length) {
+    const plain = text.slice(last)
+    const tagged = stockCtx ? renderStockTags(plain, `${keyBase}-t-end`, stockCtx) : null
+    nodes.push(<Fragment key={`${keyBase}-t-end`}>{tagged ?? plain}</Fragment>)
+  }
   return nodes
 }
 
@@ -102,8 +158,14 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
 function parseTable(lines: string[], start: number): { rows: string[][]; consumed: number } | null {
   const separator = lines[start + 1]?.trim()
   if (!separator?.startsWith('|')) return null
+  const sentinel = '\u0000'
+  const protect = (value: string) => value.replace(/\{stock:([^}]*)\}/g, (_match, inner: string) =>
+    `{stock:${inner.replace(/\|/g, sentinel)}}`)
+  const restore = (value: string) => value.replace(new RegExp(sentinel, 'g'), '|')
   const parseRow = (line: string) =>
-    line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim())
+    protect(line.trim().replace(/^\|/, '').replace(/\|$/, ''))
+      .split('|')
+      .map(cell => restore(cell.trim()))
   const header = parseRow(lines[start])
   const delimiters = parseRow(separator)
   // 只有每列都有合法分隔符时才消费第二行，否则它仍是正文。
@@ -120,7 +182,15 @@ function parseTable(lines: string[], start: number): { rows: string[][]; consume
 
 // ===== 主渲染 =====
 
-export function MarkdownRenderer({ content, compact = false }: { content: string; compact?: boolean }) {
+export function MarkdownRenderer({
+  content,
+  compact = false,
+  stockCtx,
+}: {
+  content: string
+  compact?: boolean
+  stockCtx?: StockLinkContext
+}) {
   const lines = content.replace(/\r\n/g, '\n').split('\n')
   const blocks: ReactNode[] = []
   let i = 0
@@ -152,7 +222,7 @@ export function MarkdownRenderer({ content, compact = false }: { content: string
       const mtCls = level <= 2 ? 'mt-6' : 'mt-5'
       blocks.push(
         <Heading key={key++} className={`${compact ? 'my-2 text-sm leading-5' : `${sizeCls} ${mtCls} mb-3`} font-semibold text-foreground`}>
-          {renderInline(hMatch[2], `h-${key}`)}
+          {renderInline(hMatch[2], `h-${key}`, stockCtx)}
         </Heading>,
       )
       i++
@@ -168,7 +238,7 @@ export function MarkdownRenderer({ content, compact = false }: { content: string
       }
       blocks.push(
         <blockquote key={key++} className="my-4 pl-3 border-l-2 border-amber-400/40 bg-amber-400/[0.04] py-1.5 pr-2 rounded-r text-xs text-secondary">
-          {renderInline(quoteLines.join(' '), `q-${key}`)}
+          {renderInline(quoteLines.join(' '), `q-${key}`, stockCtx)}
         </blockquote>,
       )
       continue
@@ -203,7 +273,7 @@ export function MarkdownRenderer({ content, compact = false }: { content: string
                 <tr className="bg-elevated/50">
                   {header.map((cell, ci) => (
                     <th key={ci} className={`px-2.5 py-1.5 text-left font-medium text-foreground border-b border-border/40 ${wrapCls}`}>
-                      {renderInline(cell, `th-${key}-${ci}`)}
+                      {renderInline(cell, `th-${key}-${ci}`, stockCtx)}
                     </th>
                   ))}
                 </tr>
@@ -213,7 +283,7 @@ export function MarkdownRenderer({ content, compact = false }: { content: string
                   <tr key={ri} className="border-b border-border/20 last:border-0 hover:bg-elevated/20">
                     {row.map((cell, ci) => (
                       <td key={ci} className={`px-2.5 py-1.5 text-foreground align-top ${wrapCls}`}>
-                        {renderInline(cell, `td-${key}-${ri}-${ci}`)}
+                        {renderInline(cell, `td-${key}-${ri}-${ci}`, stockCtx)}
                       </td>
                     ))}
                   </tr>
@@ -239,7 +309,7 @@ export function MarkdownRenderer({ content, compact = false }: { content: string
           {items.map((item, ii) => (
             <li key={ii} className="flex items-start gap-2 text-sm text-foreground leading-relaxed">
               <span className="mt-[7px] h-1 w-1 rounded-full bg-accent/60 shrink-0" />
-              <span>{renderInline(item, `li-${key}-${ii}`)}</span>
+              <span>{renderInline(item, `li-${key}-${ii}`, stockCtx)}</span>
             </li>
           ))}
         </ul>,
@@ -261,7 +331,7 @@ export function MarkdownRenderer({ content, compact = false }: { content: string
               <span className="mt-0.5 h-4 w-4 rounded-full bg-accent/10 text-accent text-[10px] font-mono flex items-center justify-center shrink-0">
                 {ii + 1}
               </span>
-              <span className="flex-1 text-foreground">{renderInline(item, `ol-${key}-${ii}`)}</span>
+              <span className="flex-1 text-foreground">{renderInline(item, `ol-${key}-${ii}`, stockCtx)}</span>
             </li>
           ))}
         </ol>,
@@ -272,7 +342,7 @@ export function MarkdownRenderer({ content, compact = false }: { content: string
     // 普通段落
     blocks.push(
       <p key={key++} className="my-3 text-sm text-foreground leading-relaxed">
-        {renderInline(trimmed, `p-${key}`)}
+        {renderInline(trimmed, `p-${key}`, stockCtx)}
       </p>,
     )
     i++

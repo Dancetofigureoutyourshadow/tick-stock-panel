@@ -216,6 +216,17 @@ export const QK = {
   // AI 大盘复盘
   reviewReports:        ['review-reports'] as const,
 
+  // ELTDX 新闻资讯
+  newsStatus:           ['news-status'] as const,
+  newsChannels:         ['news-channels'] as const,
+  newsHome:             (tab: number, page: number) => ['news-home', tab, page] as const,
+  newsChannel:          (channel: number, page: number, keyword: string) => ['news-channel', channel, page, keyword] as const,
+  newsPolicy:           (pageSize: number) => ['news-policy', pageSize] as const,
+  newsBrief:            (hours: number, limit: number) => ['news-brief', hours, limit] as const,
+  newsQuery:            (request: Record<string, unknown>) => ['news-query', JSON.stringify(request)] as const,
+  newsDetail:           (detailType: string, recordId: string, tableId?: string | null) => ['news-detail', detailType, recordId, tableId ?? ''] as const,
+  newsStock:            (symbol: string, kind: string, page: number) => ['news-stock', symbol, kind, page] as const,
+
   // 概念涨幅轮动矩阵
   rpsRotation:          (days: number) => ['rps-rotation', days] as const,
 

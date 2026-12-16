@@ -2971,6 +2971,77 @@ function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: stri
   return params.size ? `?${params}` : ''
 }
 
+export interface NewsItem {
+  id: string
+  title: string
+  summary: string
+  source: string
+  published_at: string | null
+  url: string | null
+  kind: string
+  channel?: number | null
+  symbol?: string | null
+  sector?: string | null
+  rank?: number
+  importance_tier?: string
+  final_score?: number
+  importance_score?: number
+  relevance_score?: number
+  sector_match_score?: number
+  authority_score?: number
+  coverage_score?: number
+  quality_score?: number
+  recency_score?: number
+  rank_reasons?: string[]
+  score_breakdown?: Record<string, number>
+  matched_keywords?: string[]
+  also_in?: string[]
+  coverage_count?: number
+  detail_type?: string | null
+  detail_table?: string | null
+  detail_id?: string | null
+}
+
+export interface NewsDetailResponse {
+  available: boolean
+  detail_type?: string
+  record_id?: string
+  title?: string | null
+  body?: string
+  published_at?: string | null
+  source?: string
+  url?: string | null
+}
+
+export interface NewsListResponse {
+  items: NewsItem[]
+  page?: number
+  page_size?: number
+  has_more?: boolean
+  provider?: string
+  fetched_at?: string
+  candidate_count?: number
+  scope?: string
+  window_hours?: number
+  window_start?: string
+  window_end?: string
+  resolved?: Record<string, any>
+  symbol?: string
+  industry_name?: string
+  count?: number
+  message?: string
+}
+
+export interface NewsQueryRequest {
+  query?: string
+  scope?: 'auto' | 'market' | 'stock' | 'industry' | 'macro' | 'theme'
+  symbol?: string | null
+  sector?: string | null
+  window_hours?: number
+  limit?: number
+  refresh?: boolean
+}
+
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
@@ -5621,6 +5692,26 @@ export const api = {
       timeoutMs: null,
       body: JSON.stringify(payload),
     }),
+  // ===== ELTDX 新闻资讯 =====
+  newsStatus: () => request<{ available: boolean; provider: string; version: string; install_hint: string }>('/api/custom/news/status'),
+  newsChannels: () => request<{ items: { id: number; name: string }[] }>('/api/custom/news/channels'),
+  newsHome: (tab = 3, page = 1, pageSize = 20, refresh = false) =>
+    request<NewsListResponse>(`/api/custom/news/home?tab=${tab}&page=${page}&page_size=${pageSize}&refresh=${refresh ? 1 : 0}`),
+  newsChannel: (channel: number, page = 1, pageSize = 20, keyword = '', refresh = false) =>
+    request<NewsListResponse>(`/api/custom/news/channel/${channel}?page=${page}&page_size=${pageSize}&keyword=${encodeURIComponent(keyword)}&refresh=${refresh ? 1 : 0}`),
+  newsPolicy: (pageSize = 30, refresh = false) =>
+    request<NewsListResponse>(`/api/custom/news/policy?page_size=${pageSize}&refresh=${refresh ? 1 : 0}`),
+  newsBrief: (windowHours = 24, limit = 30, refresh = false) =>
+    request<NewsListResponse>(`/api/custom/news/brief?window_hours=${windowHours}&limit=${limit}&refresh=${refresh ? 1 : 0}`),
+  newsQuery: (body: NewsQueryRequest) =>
+    request<NewsListResponse>('/api/custom/news/query', { method: 'POST', body: JSON.stringify(body), timeoutMs: 120_000 }),
+  newsDetail: (detailType: string, recordId: string, tableId?: string | null) => {
+    const params = new URLSearchParams({ detail_type: detailType, record_id: recordId })
+    if (tableId) params.set('tableid', tableId)
+    return request<NewsDetailResponse>(`/api/custom/news/detail?${params.toString()}`)
+  },
+  newsStock: (symbol: string, kind: 'news' | 'research' | 'announcements' | 'industry' = 'news', page = 1, pageSize = 20, refresh = false) =>
+    request<NewsListResponse>(`/api/custom/news/stock/${encodeURIComponent(symbol)}?kind=${kind}&page=${page}&page_size=${pageSize}&refresh=${refresh ? 1 : 0}`),
 }
 
 // ===== Pipeline =====

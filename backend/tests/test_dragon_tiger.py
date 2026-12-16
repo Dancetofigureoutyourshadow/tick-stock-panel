@@ -243,3 +243,33 @@ def test_get_dragon_tiger_normalizes_provider_null_thscode(data_dir, monkeypatch
     payload = dt.get_dragon_tiger(data_dir, date(2026, 8, 28))
     assert payload["state"] == "ok"
     assert payload["all"]["stock_items"][0]["thscode"] == "002731.SZ"
+
+
+def test_stock_history_spans_from_first_board_to_as_of(tmp_path):
+    """首板到复盘日之间的龙虎榜记录都要能取到(不只看当天)。"""
+    days = ["2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20",
+            "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26"]
+    for d in days:
+        (tmp_path / "kline_daily" / f"date={d}").mkdir(parents=True, exist_ok=True)
+    for d in [days[0], days[-1]]:
+        payload = {
+            "all": {
+                "trade_date": d,
+                "stock_items": [{
+                    "thscode": "000001.SZ", "name": "甲", "net_value": 1e8,
+                    "org_net_value": 0.5e8, "change": 0.1,
+                }],
+            }
+        }
+        p = tmp_path / "dragon_tiger" / f"date={d}.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    text = dt.build_stock_history_context(
+        tmp_path,
+        [{"symbol": "000001.SZ", "name": "甲", "first_board": "2026-11-17"}],
+        date(2026, 11, 26),
+    )
+
+    assert "首板2026-11-17至今" in text
+    assert "2026-11-17" in text and "2026-11-26" in text

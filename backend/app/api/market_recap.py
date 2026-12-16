@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.services import auction_benchmark, dragon_tiger, market_recap_reports, preferences
-from app.services.market_recap import recap_market_stream
+from app.services.market_recap import recap_market_stream, resolve_recap_as_of
 from app.services.ndjson_heartbeat import with_heartbeat
 
 logger = logging.getLogger(__name__)
@@ -101,8 +101,20 @@ async def analyze_market(request: Request, req: AnalyzeRequest):
             raise HTTPException(400, f"as_of 格式应为 YYYY-MM-DD,收到: {req.as_of}")
 
     async def stream_gen():
+        news: list[dict] = []
+        effective = resolve_recap_as_of(repo, as_of)
+        latest = repo.latest_daily_date() if hasattr(repo, "latest_daily_date") else None
+        if effective is not None and latest is not None and effective == latest:
+            try:
+                import asyncio
+
+                from app.services import news_feed
+
+                news = await asyncio.to_thread(news_feed.recap_news, repo.store.data_dir, 20)
+            except Exception as exc:  # noqa: BLE001 — 新闻不可用不阻断复盘
+                logger.info("复盘新闻读取失败，按无新闻降级: %s", exc)
         async for chunk in with_heartbeat(
-            recap_market_stream(repo, quote_service, depth_service, as_of, req.focus),
+            recap_market_stream(repo, quote_service, depth_service, as_of, req.focus, news=news),
         ):
             yield chunk + "\n"
 

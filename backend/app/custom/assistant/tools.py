@@ -132,6 +132,24 @@ QUICK_SUGGESTS: list[dict[str, str]] = [
     },
     # — 数据与扩展 —
     {
+        "id": "news-important",
+        "group": "行情与大盘",
+        "label": "今天有什么重要新闻",
+        "prompt": "查最近 24 小时的重要市场新闻，按重要性排序，优先政策和宏观，给出标题、来源和可能影响。",
+    },
+    {
+        "id": "news-sector",
+        "group": "行情与大盘",
+        "label": "查一个行业的新闻",
+        "prompt": "查科技行业最近 72 小时的重要新闻，先把科技映射到可用的半导体、芯片、设备、软件等行业，再按综合评分返回前 10 条。",
+    },
+    {
+        "id": "news-macro",
+        "group": "行情与大盘",
+        "label": "宏观政策有什么变化",
+        "prompt": "查最近一周宏观经济、国内政策和美联储相关的重要新闻，按增长、物价、政策、外部环境分类总结。",
+    },
+    {
         "id": "data-coverage",
         "group": "数据与扩展",
         "label": "数据是最新的吗",
@@ -1288,6 +1306,33 @@ def _get_sync_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     return out
 
 
+async def _query_news(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """查询近期重点新闻；行业/板块名称由后端词表与 AI 翻译校验。"""
+    if ctx.data_dir is None:
+        raise ValueError("数据目录不可用")
+    from app.services.news_feed import service
+
+    limit = _clamp(args.get("limit"), 1, 30, 20)
+    window_hours = _clamp(args.get("window_hours"), 1, 720, 72)
+    result = await service(Path(ctx.data_dir)).query(
+        query=str(args.get("query") or "").strip(),
+        scope=str(args.get("scope") or "auto"),
+        symbol=str(args["symbol"]).strip().upper() if args.get("symbol") else None,
+        sector=str(args["sector"]).strip() if args.get("sector") else None,
+        window_hours=window_hours,
+        limit=limit,
+    )
+    return {
+        "query": result.get("query"),
+        "scope": result.get("scope"),
+        "resolved": result.get("resolved"),
+        "candidate_count": result.get("candidate_count"),
+        "count": len(result.get("items") or []),
+        "items": result.get("items") or [],
+        "note": "新闻来自 eltdx 公共资讯接口；排名综合相关性、重要性、时效、行业匹配、来源和覆盖度。",
+    }
+
+
 async def _sync_data(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """数据补全(动作工具): 触发后台同步任务并立即返回, 不等待完成。
 
@@ -1379,6 +1424,7 @@ _LOCAL_TOOLS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "check_data_coverage": _check_data_coverage,
     "list_ext_tables": _list_ext_tables,
     "query_ext_table": _query_ext_table,
+    "query_news": _query_news,
     "get_sync_status": _get_sync_status,
     "sync_data": _sync_data,
 }
@@ -1616,6 +1662,20 @@ def _local_tool_schemas() -> list[dict[str, Any]]:
                 "limit": {"type": "integer", "description": "返回行数上限 (默认 20, 最大 100)"},
             },
             ["table"],
+        ),
+        _schema(
+            "query_news",
+            "查询股票、行业/板块、宏观或主题的近期重点新闻。支持自然语言，后端会先翻译成可用行业/板块，"
+            "再按相关性、重要性、时效、来源权威和覆盖度综合评分排序。",
+            {
+                "query": {"type": "string", "description": "自然语言问题，如 科技行业政策、宏观经济、贵州茅台公告"},
+                "scope": {"type": "string", "enum": ["auto", "market", "stock", "industry", "macro", "theme"], "description": "查询范围，默认 auto"},
+                "symbol": {"type": "string", "description": "可选证券代码，如 600519.SH"},
+                "sector": {"type": "string", "description": "可选行业/板块名称，如 科技、半导体"},
+                "window_hours": {"type": "integer", "description": "最近时间窗，1-720 小时，默认 72"},
+                "limit": {"type": "integer", "description": "返回前 N 条，1-30，默认 20"},
+            },
+            [],
         ),
         _schema(
             "get_sync_status",

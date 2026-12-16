@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ from app.indicators.pipeline import BENCH_KEYS, DEVIATION_WINDOWS, bench_rt_pct_
 from app.market_time import cn_today
 from app.services import trading_day
 
+logger = logging.getLogger(__name__)
+
 
 def _is_closed_session() -> bool:
     """工作日休市 (国庆等): 探针确定休市才视为无「今日涨跌」可叠加。未知保持叠加。"""
@@ -40,7 +43,7 @@ def _is_closed_session() -> bool:
 @dataclass(frozen=True)
 class AbnormalRule:
     board: str
-    st: bool
+    st: bool | None
     # 各窗口阈值 (小数): {窗口: (正向, 负向)} — 严重异动负向阈值更严 (见模块 docstring)
     thresholds: dict[int, tuple[float, float]]
 
@@ -87,13 +90,10 @@ def board_of(symbol: str) -> str:
     return "主板"
 
 
-def is_st_name(name: str | None) -> bool:
-    return bool(name) and "ST" in str(name).upper()
-
-
-def rule_for(symbol: str, name: str | None) -> AbnormalRule:
+def rule_for(symbol: str, name: str | None = None, *, is_st: bool | None = None) -> AbnormalRule:
+    """Display names have no authority over plugin historical status."""
     board = board_of(symbol)
-    st = is_st_name(name)
+    st = is_st
     # 主板风险警示股票 2026-07-06 起与普通股票同标准 (涨跌幅 10%,
     # 异常波动特别规定废止); st 仅为展示标记。创业板/科创板/北交所本就不区分。
     if board == "北交所":
@@ -124,28 +124,37 @@ def _status_of(closeness: float) -> str:
 
 def _hist_snapshot(repo: Any) -> dict[str, Any]:
     """enriched 最新日的偏离列快照 (60s 进程内缓存)。"""
+    from app.risk_warning import history_signature
+
+    root = getattr(getattr(repo, "store", None), "data_dir", None)
+    signature = (id(repo), history_signature(root) if root is not None else None)
     now = time.monotonic()
     with _hist_cache_lock:
         cached = _hist_cache.get("data")
-        if cached is not None and now - cached["_ts"] < _HIST_CACHE_TTL:
+        if cached is not None and cached.get("_signature") == signature and now - cached["_ts"] < _HIST_CACHE_TTL:
             return cached
 
     df, cache_date = repo.get_enriched_latest()
+    from app.risk_warning import attach_repo_st_status
+
+    df = attach_repo_st_status(df, repo)
     rows: dict[str, dict[str, Any]] = {}
     if not df.is_empty() and "symbol" in df.columns:
-        cols = ["symbol", *[c for c in ("name", "close", "change_pct",
+        cols = ["symbol", *[c for c in ("name", "date", "is_st", "is_delisted", "close", "change_pct",
                                         "deviate_3d", "deviate_10d", "deviate_30d") if c in df.columns]]
         df = df.select(cols)
         for r in df.iter_rows(named=True):
             rows[str(r["symbol"])] = {
                 "name": r.get("name"),
+                "is_st": r.get("is_st"),
+                "is_delisted": r.get("is_delisted"),
                 "close": r.get("close"),
                 "rt_pct": r.get("change_pct"),
                 "deviate_3d": r.get("deviate_3d"),
                 "deviate_10d": r.get("deviate_10d"),
                 "deviate_30d": r.get("deviate_30d"),
             }
-    payload = {"_ts": now, "rows": rows, "cache_date": cache_date.isoformat() if cache_date else None}
+    payload = {"_ts": now, "_signature": signature, "rows": rows, "cache_date": cache_date.isoformat() if cache_date else None}
     with _hist_cache_lock:
         _hist_cache["data"] = payload
     return payload
@@ -211,7 +220,7 @@ def build_overview(
 
     out_rows: list[dict[str, Any]] = []
     for symbol, base in hist_rows.items():
-        rule = rule_for(symbol, base.get("name"))
+        rule = rule_for(symbol, is_st=base.get("is_st"))
         rt_pct = base.get("rt_pct")
         rt_delta = 0.0 if includes_today else (
             (rt_pct or 0.0) - bench_by_key.get(_bench_key_of(symbol), 0.0)
@@ -240,6 +249,8 @@ def build_overview(
             "name": base.get("name"),
             "board": rule.board,
             "st": rule.st,
+            "is_st": rule.st,
+            "is_delisted": base.get("is_delisted"),
             "close": base.get("close"),
             "rt_pct": rt_pct,
             "windows": windows,
@@ -283,7 +294,7 @@ _INTRADAY_SIGNALS: tuple[tuple[str, str], ...] = (
     ("signal_volume_surge", "volume_surge"),
 )
 _INTRADAY_PRIORITY = {key: i for i, (_, key) in enumerate(_INTRADAY_SIGNALS)}
-_INTRADAY_COLS = ("symbol", "name", "close", "change_pct", "amplitude",
+_INTRADAY_COLS = ("symbol", "name", "is_st", "is_delisted", "close", "change_pct", "amplitude",
                   "vol_ratio_5d", "turnover_rate", "consecutive_limit_ups")
 
 
@@ -298,6 +309,9 @@ def build_intraday(repo: Any, limit: int = 500) -> dict[str, Any]:
     if not present:
         return empty
 
+    from app.risk_warning import attach_repo_st_status
+
+    df = attach_repo_st_status(df, repo)
     hits = df.filter(pl.any_horizontal([pl.col(c).fill_null(False) for c, _ in present]))
     if hits.is_empty():
         return empty
@@ -319,3 +333,41 @@ def build_intraday(repo: Any, limit: int = 500) -> dict[str, Any]:
         r.pop("_prio", None)
     return {"cache_date": cache_date.isoformat() if cache_date else None,
             "counts": counts, "rows": rows[:limit]}
+
+
+def build_recap_context(repo: Any, quote_service: Any = None, limit: int = 8) -> str:
+    """供 AI 复盘注入的监管口径异动摘要; 失败/无数据返回空串。"""
+    try:
+        overview = build_overview(repo, quote_service, min_closeness=0.5, limit=200)
+        rows = overview.get("rows") or []
+        counts = overview.get("counts") or {}
+        if not rows:
+            return ""
+
+        def format_row(row: dict) -> str | None:
+            windows = row.get("windows") or {}
+            if not windows:
+                return None
+            window, item = max(
+                windows.items(), key=lambda pair: pair[1].get("closeness") or 0,
+            )
+            return (
+                f"{row.get('name')}({row.get('symbol')}) {window}偏离{float(item.get('value') or 0) * 100:+.1f}%"
+                f"(阈值{float(item.get('threshold') or 0) * 100:.0f}%,"
+                f"接近度{float(item.get('closeness') or 0) * 100:.0f}%)"
+            )
+
+        lines = [
+            f"(计算时点: {overview.get('cache_date') or '—'}; "
+            "偏离值=个股N日累计涨幅-基准指数同期涨幅; "
+            "3日阈值 主板±20%/创业板科创板±30%/北交所±40%)",
+            f"- 异动家数: 已触发 {counts.get('triggered', 0)} / "
+            f"边缘(≥70%) {counts.get('edge', 0)} / 观察(≥50%) {counts.get('watch', 0)}",
+        ]
+        top = [text for text in (format_row(row) for row in rows[:limit]) if text]
+        if top:
+            lines.append("- 最接近异动阈值: " + "；".join(top))
+        return "\n".join(lines)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("异动复盘摘要构建失败: %s", exc)
+        return ""

@@ -18,7 +18,6 @@ from app.services.abnormal_moves import (
     _hist_cache_lock,
     board_of,
     build_overview,
-    is_st_name,
     rule_for,
 )
 
@@ -193,14 +192,15 @@ def test_board_and_st_rules() -> None:
     assert board_of("301123.SZ") == "创业板"
     assert board_of("688123.SH") == "科创板"
     assert board_of("920001.BJ") == "北交所"
-    assert is_st_name("*ST 某某") is True
-    assert is_st_name("正常股") is False
+    assert rule_for("600000.SH", "*ST快照").st is None
+    assert rule_for("600000.SH", "普通快照", is_st=True).st is True
+    assert rule_for("600000.SH", "*ST过时快照", is_st=False).st is False
 
     main = rule_for("600000.SH", "正常股")
     # 3日对称 ±20%; 严重异动负向更严: 10日+100%(-50%), 30日+200%(-70%)
     assert main.thresholds == {3: (0.20, 0.20), 10: (1.00, 0.50), 30: (2.00, 0.70)}
     # 2026-07-06 起主板风险警示股票与普通股票同标准 (原±15%特别规定已废止)
-    st = rule_for("600000.SH", "ST 某某")
+    st = rule_for("600000.SH", is_st=True)
     assert st.thresholds == main.thresholds
     assert st.st is True
     gem = rule_for("301123.SZ", "正常股")
@@ -597,3 +597,43 @@ def test_build_overview_rt_overlay_uses_board_benchmark(monkeypatch) -> None:
     # 创业板: 0.25 + (0.10 - 0.02) = 0.33; 沪主板无对应行情: 0.25 + 0.10 = 0.35
     assert abs(by_symbol["300001.SZ"]["windows"]["3d"]["value"] - 0.33) < 1e-9
     assert abs(by_symbol["600000.SH"]["windows"]["3d"]["value"] - 0.35) < 1e-9
+
+
+def test_recap_context_reports_counts_and_nearest_threshold(monkeypatch):
+    from app.services import abnormal_moves
+
+    overview = {
+        "cache_date": "2026-11-29",
+        "counts": {"triggered": 1, "edge": 1, "watch": 2},
+        "rows": [
+            {"symbol": "000001.SZ", "name": "甲", "windows": {
+                "3d": {"value": 0.182, "threshold": 0.20, "closeness": 0.91}}},
+            {"symbol": "000002.SZ", "name": "乙", "windows": {
+                "3d": {"value": 0.21, "threshold": 0.20, "closeness": 1.05}}},
+        ],
+    }
+    monkeypatch.setattr(abnormal_moves, "build_overview", lambda *a, **k: overview)
+
+    class _Repo:
+        def get_enriched_latest(self):
+            return pl.DataFrame(), None
+
+    text = abnormal_moves.build_recap_context(_Repo())
+    assert "已触发 1 / 边缘(≥70%) 1 / 观察(≥50%) 2" in text
+    assert "甲(000001.SZ) 3d偏离+18.2%(阈值20%,接近度91%)" in text
+    assert "压异动迹象" not in text
+
+
+def test_recap_context_empty_when_no_rows(monkeypatch):
+    from app.services import abnormal_moves
+
+    monkeypatch.setattr(
+        abnormal_moves, "build_overview",
+        lambda *a, **k: {"cache_date": None, "counts": {}, "rows": []},
+    )
+
+    class _Repo:
+        def get_enriched_latest(self):
+            return pl.DataFrame(), None
+
+    assert abnormal_moves.build_recap_context(_Repo()) == ""

@@ -284,6 +284,14 @@ def build_recap_context(data_dir: Path) -> str:
         trade_date = payload.get("trade_date") or ""
         lines = [f"(数据日期: {trade_date})"]
 
+        def _concepts(item: dict) -> str:
+            names = [c.get("name") for c in (item.get("concept_list") or []) if c.get("name")]
+            return f" [概念: {'/'.join(names[:4])}]" if names else ""
+
+        def _reason(item: dict) -> str:
+            text = (item.get("limit_reason") or "").strip()
+            return f" [题材: {text}]" if text else ""
+
         top_buy = sorted(
             [i for i in items if (i.get("net_value") or 0) > 0],
             key=lambda x: x.get("net_value") or 0, reverse=True,
@@ -293,6 +301,7 @@ def build_recap_context(data_dir: Path) -> str:
                 f"{i.get('name')}({i.get('thscode')}) 净买{float(i.get('net_value') or 0)/1e8:.2f}亿"
                 f" 涨跌{(i.get('change') or 0)*100:.1f}%"
                 + (" [3日榜]" if i.get("range_days") == 3 else "")
+                + _concepts(i) + _reason(i)
                 for i in top_buy))
         top_sell = sorted(
             [i for i in items if (i.get("net_value") or 0) < 0],
@@ -301,10 +310,12 @@ def build_recap_context(data_dir: Path) -> str:
         if top_sell:
             lines.append("净卖出居前: " + "; ".join(
                 f"{i.get('name')} 净卖{abs(float(i.get('net_value') or 0))/1e8:.2f}亿"
+                + _concepts(i)
                 for i in top_sell))
         if org_items:
             lines.append("机构净买居前: " + "; ".join(
                 f"{i.get('name')} 机构净买{float(i.get('org_net_value') or 0)/1e8:.2f}亿"
+                + _concepts(i) + _reason(i)
                 for i in sorted(org_items, key=lambda x: x.get("org_net_value") or 0, reverse=True)[:5]))
         if hm_items:
             lines.append("活跃游资: " + "; ".join(
@@ -314,3 +325,112 @@ def build_recap_context(data_dir: Path) -> str:
     except Exception as e:  # noqa: BLE001 — 摘要失败不影响复盘主流程
         logger.debug("龙虎榜复盘摘要构建失败: %s", e)
         return ""
+
+
+def _stock_history_path(data_dir: Path, symbol: str) -> Path:
+    return data_dir / "dragon_tiger" / "stock_history" / f"{symbol}.json"
+
+
+def _load_stock_history(data_dir: Path, symbol: str) -> dict:
+    try:
+        data = json.loads(_stock_history_path(data_dir, symbol).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_stock_history(data_dir: Path, symbol: str, records: dict) -> None:
+    path = _stock_history_path(data_dir, symbol)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".part")
+        tmp.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def build_stock_history_context(
+    data_dir: Path,
+    candidates: list[dict],
+    as_of: date_cls,
+    max_days: int = 250,
+) -> str:
+    """压异动/偏移异动候选的「首板至今」龙虎榜记录。"""
+    if not candidates:
+        return ""
+    days = _local_trading_days(data_dir)
+    if not days:
+        return ""
+    provider = _provider()
+    board_cache: dict[date_cls, dict | None] = {}
+    lines: list[str] = []
+    for item in candidates[:6]:
+        symbol = str(item.get("symbol") or "").upper()
+        name = str(item.get("name") or symbol)
+        first = item.get("first_board")
+        try:
+            start = date_cls.fromisoformat(str(first)) if first else days[-min(len(days), 10)]
+        except ValueError:
+            start = days[-min(len(days), 10)]
+        event_dates = {str(x) for x in (item.get("event_dates") or []) if str(x)}
+        window = [d for d in days if start <= d <= as_of][-max_days:]
+        scan_days = (
+            [d for d in window if d.isoformat() in event_dates]
+            if event_dates else window
+        )
+        cache = _load_stock_history(data_dir, symbol)
+        cached = cache.get("records") if isinstance(cache.get("records"), dict) else {}
+        fetched_any = False
+        records: list[tuple[date_cls, dict]] = []
+        for d in scan_days:
+            key = d.isoformat()
+            if key in cached:
+                continue
+            if d not in board_cache:
+                payload = _load_cache(_cache_path(data_dir, d))
+                board = (payload or {}).get("all")
+                if board is None and provider is not None:
+                    try:
+                        board = _boards_of(provider, "all", d.isoformat())
+                    except Exception:  # noqa: BLE001 — 单日缺失跳过
+                        board = None
+                board_cache[d] = board
+            board = board_cache[d]
+            hit = None
+            if board is not None:
+                for row in board.get("stock_items") or []:
+                    code = str(row.get("thscode") or "").upper()
+                    if not code:
+                        code = derive_thscode(row.get("ticker")) or ""
+                    if code == symbol:
+                        hit = row
+                        break
+                cached[key] = hit
+                fetched_any = True
+        if fetched_any:
+            _save_stock_history(data_dir, symbol, {"updated": as_of.isoformat(), "records": cached})
+        for key, row in cached.items():
+            if not isinstance(row, dict):
+                continue
+            try:
+                d = date_cls.fromisoformat(key)
+            except ValueError:
+                continue
+            if start <= d <= as_of:
+                records.append((d, row))
+        records.sort(key=lambda x: x[0])
+        if not records:
+            lines.append(f"- {name}({symbol}) 首板{first or '未知'}至今: 未见龙虎榜记录")
+            continue
+        segs = []
+        for d, row in records:
+            net = float(row.get("net_value") or 0) / 1e8
+            org = row.get("org_net_value")
+            org_txt = f"/机构{float(org) / 1e8:+.2f}亿" if org is not None else ""
+            segs.append(
+                f"{d.isoformat()} 净买{net:+.2f}亿{org_txt}"
+                f" 涨跌{(row.get('change') or 0) * 100:+.1f}%"
+            )
+        lines.append(f"- {name}({symbol}) 首板{first or '未知'}至今: " + "; ".join(segs))
+    return "\n".join(lines)

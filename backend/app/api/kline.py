@@ -1120,6 +1120,54 @@ def get_minute_batch(request: Request, body: dict):
             if parts:
                 result.update(minute_adjust.chart_vwap_frames(parts, repo.store.data_dir, trade_date, asset))
 
+    try:
+        from app.services.minute_cycle_records import append_source_observation
+
+        local_only = [
+            sym for sym in symbols if sym in result and sym not in live_map
+        ]
+        if local_only:
+            append_source_observation(
+                repo.store.data_dir,
+                event_type=(
+                    "cache_fallback"
+                    if any(sym in truncated for sym in local_only)
+                    else "local_cache"
+                ),
+                asset_type="mixed",
+                symbols=local_only,
+                status=(
+                    "truncated_cache"
+                    if any(sym in truncated for sym in local_only)
+                    else "cache_hit"
+                ),
+                details={
+                    "full_minute_local": full_minute_healthy,
+                    "live_symbols": sorted(live_map),
+                    "local_only_symbols": local_only,
+                    "truncated": sorted(truncated),
+                },
+            )
+        merged_symbols = sorted(set(local_parts) & set(live_map))
+        if merged_symbols:
+            append_source_observation(
+                repo.store.data_dir,
+                event_type="merged_event",
+                asset_type="mixed",
+                symbols=merged_symbols,
+                status="merged",
+                details={
+                    "from_local": sorted(
+                        set(local_parts) & set(merged_symbols)
+                    ),
+                    "from_live": sorted(
+                        set(live_map) & set(merged_symbols)
+                    ),
+                },
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("minute-batch 来源审计写入失败", exc_info=True)
+
     # since 增量过滤: 只回 >= since 的K (含动态最后一根), 无新增的 symbol 不回
     if since_dt is not None:
         result = {
@@ -1141,6 +1189,34 @@ def get_minute_batch(request: Request, body: dict):
         _batch_frames_json(result, "datetime", "%Y-%m-%dT%H:%M:%S", extra),
         pref_key="minute_batch_compress",
     )
+
+
+@router.get("/minute-sync-cycles")
+def get_minute_sync_cycles(
+    request: Request,
+    trading_day: str | None = Query(None),
+    since_sequence: int | None = Query(None, ge=1),
+    limit: int = Query(100, ge=1, le=500),
+):
+    """Read only the append-only minute cycles and source observations."""
+    from app.services.minute_cycle_records import (
+        read_cycle_records,
+        read_source_observations,
+    )
+
+    data_dir = request.app.state.repo.store.data_dir
+    cycles = read_cycle_records(
+        data_dir,
+        trading_day=trading_day,
+        since_sequence=since_sequence,
+        limit=limit,
+    )
+    observations = read_source_observations(data_dir, limit=limit)
+    return {
+        **cycles,
+        "observations": observations["observations"],
+        "observation_count": observations["count"],
+    }
 
 
 def _chart_minute_rows(repo, symbol: str, trade_date: date, asset_type: str, frame):

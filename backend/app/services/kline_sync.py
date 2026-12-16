@@ -932,6 +932,7 @@ def _try_custom_minute(
     freq: str = "1m",
     on_chunk_done: Callable[[int, int, str], None] | None = None,
     on_segment: Callable[[pl.DataFrame], None] | None = None,
+    cycle_capture=None,
 ) -> tuple[pl.DataFrame | None, bool]:
     """尝试从自定义分钟源拉取。返回 (df, should_fallback_to_tickflow)。
 
@@ -1001,7 +1002,11 @@ def _try_custom_minute(
                 try:
                     if not isinstance(incoming, pl.DataFrame):
                         raise ValueError("分钟源未返回标准数据帧")
-                    df = _normalize_minute(incoming, source=provider_name)
+                    df = _normalize_minute(
+                        incoming,
+                        source=provider_name,
+                        allow_clock_shift=provider_name != "eltdx_minute",
+                    )
                     if not df.is_empty():
                         required = set(CANONICAL_MINUTE_COLS) - {"amount"}
                         if required - set(df.columns):
@@ -1010,6 +1015,8 @@ def _try_custom_minute(
                             raise ValueError("分钟数据标的或时间为空")
                 except Exception as exc:  # malformed frames must not be published
                     raise ProviderRequestError(f"分钟源 {provider_name} 数据校验失败") from exc
+                if cycle_capture is not None:
+                    cycle_capture.observe(df)
                 if not df.is_empty():
                     on_segment(df)
         finally:
@@ -1033,13 +1040,19 @@ def _try_custom_minute(
         return (pl.DataFrame(), False)
     try:
         # 时区契约守卫: 插件/自定义源帧同样收口为北京墙钟 (CONTRIBUTING §3.3)
-        df = _normalize_minute(df, source=provider_name)
+        df = _normalize_minute(
+            df,
+            source=provider_name,
+            allow_clock_shift=provider_name != "eltdx_minute",
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning(
             "custom minute provider %s datetime 契约校验失败; not falling back to TickFlow: %s",
             provider_name, e,
         )
         return (pl.DataFrame(), False)
+    if cycle_capture is not None:
+        cycle_capture.observe(df)
     return (df, False)
 
 
@@ -1055,6 +1068,7 @@ def sync_minute_batch(
     on_segment: Callable[[pl.DataFrame], None] | None = None,
     asset_type: AssetType = "stock",
     raw_basis: bool = False,
+    cycle_capture=None,
 ) -> pl.DataFrame:
     """向选中的分钟源交付完整标的列表和时间窗;消费源返回的标准帧。
 
@@ -1071,6 +1085,7 @@ def sync_minute_batch(
     df, fallback = _try_custom_minute(
         symbols, start_time=start_time, end_time=end_time,
         asset_type=asset_type, freq="1m", on_chunk_done=on_chunk_done, on_segment=on_segment,
+        cycle_capture=cycle_capture,
     )
     if not fallback:
         if on_segment is not None:
@@ -1163,11 +1178,37 @@ def fetch_intraday_monitor_batch(
     source = support["source"]
     if source in {"custom_minute", "minute_batch"}:
         limits = resolve_limit(capset, Cap.KLINE_MINUTE_BATCH) if capset else None
-        return sync_minute_batch(
-            symbols, start_time=start_time, end_time=now,
-            batch_size=limits.batch if limits else None,
-            rpm=limits.rpm if limits else None,
+        from app.config import settings
+        from app.services.minute_cycle_records import (
+            MinuteCycleCapture,
+            _finish_cycle_capture,
         )
+        provider_name = _selected_minute_provider_name()
+        provider, fallback, _ = _resolve_minute_provider(provider_name)
+        capture = None if fallback else MinuteCycleCapture(
+            settings.data_dir,
+            source=provider_name,
+            symbols=symbols,
+            asset_type="stock",
+            start_time=start_time,
+            end_time=now,
+            provider=provider,
+            operation="live_monitor_fetch",
+        )
+        try:
+            frame = sync_minute_batch(
+                symbols,
+                start_time=start_time,
+                end_time=now,
+                batch_size=limits.batch if limits else None,
+                rpm=limits.rpm if limits else None,
+                cycle_capture=capture,
+            )
+        except BaseException as exc:
+            _finish_cycle_capture(capture, exc)
+            raise
+        _finish_cycle_capture(capture)
+        return frame
 
     tf = get_client()
     frames: list[pl.DataFrame] = []
@@ -1734,6 +1775,23 @@ def sync_and_persist_minute(
                 written += _write_minute_partition(seg_df, minute_dir)
 
     segment_days = preferences.get_minute_sync_segment_days()
+    cycle_capture = None
+    if not fallback:
+        from app.services.minute_cycle_records import (
+            MinuteCycleCapture,
+            _finish_cycle_capture,
+        )
+        cycle_provider, _, _ = _resolve_minute_provider(minute_provider)
+        cycle_capture = MinuteCycleCapture(
+            repo.store.data_dir,
+            source=minute_provider,
+            symbols=symbols,
+            asset_type=asset_type,
+            start_time=start_time,
+            end_time=end_time,
+            provider=cycle_provider,
+            operation="history_write",
+        )
     try:
         sync_minute_batch(
             symbols, start_time=start_time, end_time=end_time,
@@ -1743,7 +1801,12 @@ def sync_and_persist_minute(
             on_segment=_persist,
             asset_type=asset_type,
             raw_basis=raw_basis,
+            cycle_capture=cycle_capture,
         )
+    except BaseException as exc:
+        if cycle_capture is not None:
+            _finish_cycle_capture(cycle_capture, exc)
+        raise
     finally:
         # 后续批次失败时，先前已落盘的股票/ETF 分区仍需可查询。
         if written or range_write_started:
@@ -1752,6 +1815,8 @@ def sync_and_persist_minute(
             if on_updated is not None:
                 on_updated("minute")
 
+    if cycle_capture is not None:
+        _finish_cycle_capture(cycle_capture)
     if written:
         logger.info("minute K synced: %d rows (%d symbols)", written, len(symbols))
     return written

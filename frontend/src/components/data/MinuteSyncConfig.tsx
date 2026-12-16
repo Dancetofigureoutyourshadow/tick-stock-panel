@@ -32,9 +32,9 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
   const segmentDays = prefs.data?.minute_sync_segment_days ?? 20
   const [localDays, setLocalDays] = useState(days)
   const [localSegment, setLocalSegment] = useState(segmentDays)
-
-  useEffect(() => { setLocalDays(days) }, [days])
-  useEffect(() => { setLocalSegment(segmentDays) }, [segmentDays])
+  // 向后获取天数独立控制, 不依赖「自动同步」开关; 未手动改过时跟随偏好天数
+  const [catchupDaysOverride, setCatchupDaysOverride] = useState<number | null>(null)
+  const catchupDays = catchupDaysOverride ?? localDays
 
   useEffect(() => { setLocalDays(days) }, [days])
   useEffect(() => { setLocalSegment(segmentDays) }, [segmentDays])
@@ -72,14 +72,16 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
     if (job_id) onJobStart?.(job_id)
   }
 
-  // 手动获取 (两个独立按钮, 各自指定天数, 不影响自动同步偏好)
-  const [fetchingMode, setFetchingMode] = useState<'' | '40d' | '1y'>('')
-  const handleFetch = (mode: '40d' | '1y') => {
+  // 手动获取 (三个独立入口, 不影响自动同步偏好)
+  const [fetchingMode, setFetchingMode] = useState<'' | '40d' | '1y' | 'latest'>('')
+  const handleFetch = (mode: '40d' | '1y' | 'latest') => {
     if (!hasMinuteCap) return
-    // 单次获取 = 按「分段大小」拉一段 (向前扩展); 1年 = 拉365天按分段切多段
-    const fetchDays = mode === '40d' ? localSegment : 365
+    // 向后获取不传 extend: 后端从本地最新分钟追到当前; days 仅在本地无数据时作为回溯窗口
+    const args: [number, boolean?] = mode === 'latest'
+      ? [catchupDays]
+      : [mode === '40d' ? localSegment : 365, true]
     setFetchingMode(mode)
-    api.syncMinute(fetchDays, true).then((res) => {
+    api.syncMinute(...args).then((res) => {
       qc.invalidateQueries({ queryKey: QK.dataStatus })
       followMinuteJob(res)
     }).finally(() => setFetchingMode(''))
@@ -303,10 +305,42 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
             <><Calendar className="h-3.5 w-3.5" /><span>获取最近 1 年</span><span className="text-[9px] opacity-70">分段拉取</span></>
           )}
         </button>
+        <div className="col-span-2 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-secondary">向后获取天数</span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setCatchupDaysOverride(Math.max(1, catchupDays - 1))}
+              disabled={!hasMinuteCap || catchupDays <= 1}
+              aria-label="减少向后获取天数"
+              className="h-6 w-6 flex items-center justify-center rounded-l-btn bg-elevated border border-border text-secondary hover:bg-border/50 disabled:opacity-30 transition-colors text-xs"
+            >−</button>
+            <div className="h-6 w-8 flex items-center justify-center border-y border-border text-[11px] font-mono tabular-nums bg-base text-foreground">
+              {catchupDays}
+            </div>
+            <button
+              onClick={() => setCatchupDaysOverride(Math.min(30, catchupDays + 1))}
+              disabled={!hasMinuteCap || catchupDays >= 30}
+              aria-label="增加向后获取天数"
+              className="h-6 w-6 flex items-center justify-center rounded-r-btn bg-elevated border border-border text-secondary hover:bg-border/50 disabled:opacity-30 transition-colors text-xs"
+            >+</button>
+            <span className="text-[10px] text-muted">天</span>
+          </div>
+        </div>
+        <button
+          onClick={() => handleFetch('latest')}
+          disabled={!hasMinuteCap || fetchingMode !== ''}
+          title="从本地最新分钟补到当前时间；天数仅在本地无分钟数据时作为回溯窗口"
+          className="col-span-2 inline-flex min-h-14 flex-col items-center justify-center gap-1 px-2 py-2 rounded-btn border border-accent/30 bg-elevated/40 text-foreground text-xs font-medium hover:bg-elevated disabled:opacity-40 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+        >
+          {fetchingMode === 'latest' ? (
+            <><Loader2 className="h-3.5 w-3.5 animate-spin" /><span>获取中…</span></>
+          ) : (
+            <><Download className="h-3.5 w-3.5" /><span>从最新向后获取 {catchupDays} 天</span><span className="text-[9px] opacity-70">补到今天</span></>
+          )}
+        </button>
         </div>
         <div className="text-[11px] text-muted leading-relaxed">
-          A股标的 · 前复权价格 · 从本地最早数据向前叠加 ·{' '}
-          均按上方「分段大小」分段拉取、每段即落盘
+          A股标的 · 前复权价格 · 「单次 / 1 年」从本地最早数据向前叠加，「向后获取」从本地最新时间补到今天 · 每段即落盘
         </div>
         <form aria-labelledby={`${tabId}-range-title`} className="space-y-3 border-t border-border/60 pt-4"
           onSubmit={event => {

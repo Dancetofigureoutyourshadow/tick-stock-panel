@@ -19,7 +19,12 @@ _BJ_HOURS = [9, 10, 11, 13, 14, 15]
 _UTC_SHIFTED_HOURS = [1, 2, 3, 5, 6, 7]
 
 
-def _enforce_minute_beijing_wallclock(df: pl.DataFrame, *, source: str) -> pl.DataFrame:
+def _enforce_minute_beijing_wallclock(
+    df: pl.DataFrame,
+    *,
+    source: str,
+    allow_clock_shift: bool = True,
+) -> pl.DataFrame:
     """分钟 K datetime 时区契约守卫: 统一为北京墙钟 (naive)。
 
     契约 (CONTRIBUTING §3.3): kline_minute.datetime 必须是北京时间墙钟, 如 09:35:00。
@@ -65,6 +70,10 @@ def _enforce_minute_beijing_wallclock(df: pl.DataFrame, *, source: str) -> pl.Da
             f"sample={df['datetime'].drop_nulls().head(2).to_list()}): "
             "契约要求北京墙钟 (09:30-15:00), 既非交易时段也非 UTC 平移特征"
         )
+    if (utc_shifted > beijing) and not allow_clock_shift:
+        raise ValueError(
+            f"minute datetime 口径未经证实，拒绝按时区特征改写 (source={source})"
+        )
     if utc_shifted > beijing:
         if beijing:
             logger.warning(
@@ -85,7 +94,13 @@ def _enforce_minute_beijing_wallclock(df: pl.DataFrame, *, source: str) -> pl.Da
     return df
 
 
-def _normalize_minute(df_in, default_symbol: str | None = None, *, source: str = "tickflow") -> pl.DataFrame:
+def _normalize_minute(
+    df_in,
+    default_symbol: str | None = None,
+    *,
+    source: str = "tickflow",
+    allow_clock_shift: bool = True,
+) -> pl.DataFrame:
     """把 SDK 返回的分钟 K 数据规范成 canonical 列 (datetime 收口为北京墙钟)。"""
     if df_in is None or len(df_in) == 0:
         return pl.DataFrame()
@@ -125,7 +140,11 @@ def _normalize_minute(df_in, default_symbol: str | None = None, *, source: str =
 
     if "datetime" in df.columns:
         # 时区契约守卫: 须在下方通用 us-cast 之前, 避免带时区列被静默剥成 UTC-naive
-        df = _enforce_minute_beijing_wallclock(df, source=source)
+        df = _enforce_minute_beijing_wallclock(
+            df,
+            source=source,
+            allow_clock_shift=allow_clock_shift,
+        )
 
     if "symbol" not in df.columns and default_symbol is not None:
         df = df.with_columns(pl.lit(default_symbol).alias("symbol"))

@@ -57,10 +57,37 @@ def pull(repo, symbols: list[str], *, asset_type: str, start: datetime, end: dat
 
     def fetch(owned):
         wanted = [key[-1] for key in owned]
-        frame = kline_sync.sync_minute_batch(
-            wanted, start_time=start, end_time=end, batch_size=batch_size, rpm=rpm,
-            asset_type=asset_type, raw_basis=raw_basis,
-        )
+        from app.services import minute_cycle_records
+
+        capture = None
+        if source.provider != "tickflow":
+            provider, _, _ = kline_sync._resolve_minute_provider(source.provider)
+            capture = minute_cycle_records.MinuteCycleCapture(
+                root,
+                source=source.provider,
+                symbols=wanted,
+                asset_type=asset_type,
+                start_time=start,
+                end_time=end,
+                provider=provider,
+                operation="live_fetch",
+            )
+        kwargs = {
+            "start_time": start,
+            "end_time": end,
+            "batch_size": batch_size,
+            "rpm": rpm,
+            "asset_type": asset_type,
+            "raw_basis": raw_basis,
+        }
+        if capture is not None:
+            kwargs["cycle_capture"] = capture
+        try:
+            frame = kline_sync.sync_minute_batch(wanted, **kwargs)
+        except BaseException as exc:
+            minute_cycle_records._finish_cycle_capture(capture, exc)
+            raise
+        minute_cycle_records._finish_cycle_capture(capture)
         persisted = False
         with repo._write_lock:
             if (source != kline_sync.minute_source_stamp()

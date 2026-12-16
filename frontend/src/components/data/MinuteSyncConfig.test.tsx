@@ -77,6 +77,12 @@ async function click(text: string) {
   await act(async () => button.click())
   await settle()
 }
+async function clickAria(label: string) {
+  const button = host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!
+  expect(button).toBeTruthy()
+  await act(async () => button.click())
+  await settle()
+}
 async function filter(value: string) {
   const input = host.querySelector<HTMLInputElement>('input[placeholder="按代码 / 日期过滤"]')!
   expect(input).toBeTruthy()
@@ -187,11 +193,18 @@ it('分页限制单页记录, 刷新后记录减少仍能显示有效页', async
   expect(host.textContent).toContain('000001.SZ')
 })
 
-it('手动获取仍使用分段天数并通知任务, 清空必须经过二次确认', async () => {
+it('手动获取仍使用分段天数并通知任务, 向后获取不传 extend', async () => {
   await render()
   await click('单次获取 20 天')
   expect(api.syncMinute).toHaveBeenCalledWith(20, true)
   expect(onJobStart).toHaveBeenCalledWith('minute-job')
+  await click('从最新向后获取 5 天')
+  // 只传天数 => 请求体不带 extend, 走从本地最新分钟追到当前的增量路径
+  expect(api.syncMinute).toHaveBeenLastCalledWith(5)
+  await clickAria('增加向后获取天数')
+  await click('从最新向后获取 6 天')
+  expect(api.syncMinute).toHaveBeenLastCalledWith(6)
+  expect(onJobStart).toHaveBeenCalledTimes(3)
   await click('清空分钟K数据')
   expect(api.clearMinute).not.toHaveBeenCalled()
   expect(host.textContent).toContain('确认清空分钟K数据？')
@@ -242,6 +255,8 @@ it('无分钟能力时禁用拉取和补齐, 仍能查看本地体检结果', as
   await render(false)
   expect([...host.querySelectorAll('button')].find(b => b.textContent?.includes('单次获取'))?.disabled).toBe(true)
   expect(host.querySelector<HTMLInputElement>('input[name="start_date"]')?.disabled).toBe(true)
+  expect([...host.querySelectorAll('button')].find(b => b.textContent?.includes('从最新向后获取'))?.disabled).toBe(true)
+  expect(host.querySelector<HTMLButtonElement>('[aria-label="增加向后获取天数"]')?.disabled).toBe(true)
   await click('数据体检')
   const repairs = [...host.querySelectorAll('button')].filter(b => b.textContent?.includes('尝试补齐'))
   expect(repairs.length).toBeGreaterThan(0)

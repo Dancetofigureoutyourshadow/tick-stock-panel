@@ -345,6 +345,9 @@ def test_minute_filter_daily_history_validation(tmp_path):
 
 
 def test_minute_run_injects_daily_history(tmp_path):
+    from tests.st_history_fixtures import write_st_events
+
+    write_st_events(tmp_path, {"600001.SH": False})
     # fn 直接消费 daily (对涨停信号求和), 验证引擎把 context.daily_history 注入
     (tmp_path / "m_use_daily.py").write_text(
         'import polars as pl\n'
@@ -357,7 +360,7 @@ def test_minute_run_injects_daily_history(tmp_path):
         '    return daily.group_by("symbol").agg(\n'
         '        close=pl.col("signal_limit_up").sum() + 10.0)\n'
     )
-    engine = StrategyEngine(strategy_dirs=[tmp_path])
+    engine = StrategyEngine(strategy_dirs=[tmp_path], data_dir=tmp_path)
     context = StrategyDataContext(
         asset_type="stock",
         timeframe="1m",
@@ -379,8 +382,13 @@ def test_minute_run_injects_daily_history(tmp_path):
 
 
 def test_minute_context_run_applies_enriched_basic_filter(tmp_path):
+    from tests.st_history_fixtures import write_st_events
+
+    write_st_events(tmp_path, {
+        "600001.SH": False, "600002.SH": True, "600003.SH": False, "600004.SH": False,
+    })
     (tmp_path / "m_basic.py").write_text(_minute_code("m_basic"))
-    engine = StrategyEngine(strategy_dirs=[tmp_path])
+    engine = StrategyEngine(strategy_dirs=[tmp_path], data_dir=tmp_path)
 
     hist = pl.concat([
         _bars("600001.SH", [(10.0, 20.0, 25.0)] * 7),   # 命中, 收盘 20

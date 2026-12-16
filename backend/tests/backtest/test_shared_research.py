@@ -91,7 +91,7 @@ def test_research_delegation_keeps_io_in_the_host():
 
     assert matrix.apply_time_masks is matrix_selection.apply_time_masks
     assert dynamic_daily.exact_execution_prices is daily_prices.exact_execution_prices
-    assert price_basis.BackwardAdjustment.matrix is daily_prices.BackwardAdjustment.matrix
+    assert issubclass(price_basis.BackwardAdjustment, daily_prices.BackwardAdjustment)
     assert factor.FactorBacktestService._calc_ic is factor_metrics.FactorMetrics._calc_ic
     assert mining_runtime._factor_metric is factor_metrics._factor_metric
     assert financials.build_fundamental_matrices is fundamentals.build_fundamental_matrices

@@ -300,6 +300,7 @@ def _worker_entry(task: dict[str, Any], event_queue, cancel_event) -> None:
         strategy_engine = StrategyEngine(
             strategy_dirs=_strategy_dirs(data_dir),
             override_loader=lambda sid: strategy_config.load_override(data_dir, sid),
+            data_dir=data_dir,
         )
         service = StrategyBacktestService(BacktestEngine(repo), strategy_engine)
 

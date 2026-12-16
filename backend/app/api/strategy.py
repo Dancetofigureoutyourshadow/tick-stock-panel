@@ -247,6 +247,7 @@ def _strategy_detail(
         "order_by": s.meta.get("order_by", "score"),
         "descending": s.meta.get("descending", True),
         "limit": s.meta.get("limit", 30),
+        "max_positions": s.meta.get("max_positions"),
         "display_limit": overrides.get("display_limit") if overrides and "display_limit" in overrides else None,
         # 叠加策略: 子策略列表与权重(供前端展示)。override.children 可覆盖 META 固化值。
         "composite_children": (

@@ -363,7 +363,7 @@ class StrategyBacktestRequest(BaseModel):
     commission_pct: float | None = None
     stamp_tax_pct: float | None = None
     slippage_bps: float = 5.0
-    max_positions: int = 10
+    max_positions: int = Field(default=5, ge=1, le=10)
     max_exposure_pct: float = 1.0
     initial_capital: float = 1_000_000.0
     position_sizing: Literal["equal", "score_weight", "policy"] = "equal"
@@ -380,6 +380,22 @@ class StrategyBacktestRequest(BaseModel):
     entry_filters: EntryFilters | None = None
     filter_data_version: Digest | None = None
     audit_future_leak: bool = True
+
+
+def _effective_strategy_max_positions(request: Request, strategy_id: str, requested: int) -> int:
+    """Resolve the actual concurrent holding cap.
+
+    A strategy's explicit META.max_positions is authoritative and is capped at
+    the UI/API hard ceiling of 10. Strategies without that declaration use the
+    request value. META.limit remains a candidate/display limit.
+    """
+    safe_requested = min(10, max(1, int(requested)))
+    engine = getattr(request.app.state, "strategy_engine", None)
+    strategy = engine.get(strategy_id) if engine is not None else None
+    declared = strategy.meta.get("max_positions") if strategy is not None else None
+    if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0:
+        return min(10, declared)
+    return safe_requested
 
 
 def _guard_minute_strategy_backtest(
@@ -441,6 +457,9 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
                 status_code=400,
                 detail=f"仓位策略不存在或不可用: {req.position_policy!r}",
             )
+    effective_max_positions = _effective_strategy_max_positions(
+        request, req.strategy_id, req.max_positions,
+    )
     cfg = StrategyBacktestConfig(
         strategy_id=req.strategy_id,
         symbols=req.symbols if req.symbols else None,
@@ -455,7 +474,7 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         commission_pct=req.commission_pct,
         stamp_tax_pct=req.stamp_tax_pct,
         slippage_bps=req.slippage_bps,
-        max_positions=req.max_positions,
+        max_positions=effective_max_positions,
         max_exposure_pct=req.max_exposure_pct,
         initial_capital=req.initial_capital,
         position_sizing=req.position_sizing,
@@ -699,7 +718,7 @@ async def strategy_stream(
     commission_pct: float | None = None,
     stamp_tax_pct: float | None = None,
     slippage_bps: float = 5.0,
-    max_positions: int = 10,
+    max_positions: int = 5,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
     position_sizing: str = "equal",
@@ -758,6 +777,8 @@ async def strategy_stream(
     if snapshot_ref is None:
         _guard_minute_strategy_backtest(request, strategy_id, start_date, asset_type)
 
+    effective_max_positions = _effective_strategy_max_positions(request, strategy_id, max_positions)
+
     # 服务端范围保护
     guard_violated = False
     if settings.backtest_range_guard:
@@ -768,7 +789,7 @@ async def strategy_stream(
     job_key = _make_job_key(
         strategy_id, symbols, start, end,
         matching, entry_fill, exit_fill,
-        fees_pct, slippage_bps, max_positions, max_exposure_pct, initial_capital, position_sizing,
+        fees_pct, slippage_bps, effective_max_positions, max_exposure_pct, initial_capital, position_sizing,
         params, overrides,
         mode, holding_days,
         commission_pct, stamp_tax_pct,
@@ -1148,7 +1169,7 @@ async def optimize_robust_stream(
     commission_pct: float | None = None,
     stamp_tax_pct: float | None = None,
     slippage_bps: float = 5.0,
-    max_positions: int = 10,
+    max_positions: int = 5,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
     position_sizing: str = "equal",
@@ -1189,10 +1210,12 @@ async def optimize_robust_stream(
     if settings.backtest_range_guard and (end_date - start_date).days + 1 > BACKTEST_MAX_SERVER_DAYS:
         guard_violated = True
 
+    effective_max_positions = _effective_strategy_max_positions(request, strategy_id, max_positions)
+
     direction = direction or None
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
-        max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
+        effective_max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     job_key = "robust:" + _make_opt_job_key(
@@ -1345,7 +1368,7 @@ async def walkforward_stream(
     commission_pct: float | None = None,
     stamp_tax_pct: float | None = None,
     slippage_bps: float = 5.0,
-    max_positions: int = 10,
+    max_positions: int = 5,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
     position_sizing: str = "equal",
@@ -1378,9 +1401,11 @@ async def walkforward_stream(
         earliest = request.app.state.repo.earliest_daily_date()
         start_date = earliest or (end_date - timedelta(days=STRATEGY_DEFAULT_DAYS))
 
+    effective_max_positions = _effective_strategy_max_positions(request, strategy_id, max_positions)
+
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
-        max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
+        effective_max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     windows = f"{train_days}/{test_days}/{step_days}"

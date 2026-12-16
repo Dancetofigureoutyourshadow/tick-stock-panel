@@ -55,6 +55,7 @@ from app.backtest.minute_replay import (
     MinuteSignalReplayer,
     minute_panel_start,
     minute_replay_feature_plan,
+    run_minute_backtest,
 )
 from app.backtest.minute_trigger import (
     build_minute_entry_reference,
@@ -564,6 +565,12 @@ def _basic_filter_dependencies(config: dict) -> set[str]:
     if not config or not config.get("enabled", True):
         return set()
     dependencies = {"symbol", "close"}
+    if any(
+        config.get(f"{prefix}_{bound}") is not None
+        for prefix in ("price", "market_cap", "float_cap")
+        for bound in ("min", "max")
+    ):
+        dependencies.add("raw_close")
     if any(config.get(key) is not None for key in ("amount_min", "amount_max")):
         dependencies.add("amount")
     if any(config.get(key) is not None for key in ("turnover_min", "turnover_max")):
@@ -573,7 +580,7 @@ def _basic_filter_dependencies(config: dict) -> set[str]:
     if any(config.get(key) is not None for key in ("float_cap_min", "float_cap_max")):
         dependencies.add("float_shares")
     if config.get("exclude_st"):
-        dependencies.add("name")
+        dependencies.update({"is_st", "is_delisted"})
     return dependencies
 
 
@@ -2648,10 +2655,18 @@ class StrategyBacktestService:
         )
 
         adapter = MinuteSignalReplayer(self.engine, self.strategy_engine)
-        runner = minute_strategy.run_minute_backtest
+        minute_exit_hits = []
+        runner = run_minute_backtest
         details = {}
         if minute_exit:
             runner = execution.minute_runner(self.engine.repo, params, details, evidence)
+        replay_inputs = adapter.inputs(
+            s, panel=panel, minute_days=minute_days, params=params, overrides=overrides,
+            symbols=config.symbols, evidence=evidence, price_basis=config.price_basis,
+            exit_hits=minute_exit_hits,
+        )
+        if not minute_exit:
+            replay_inputs["exit_hits"] = minute_exit_hits
         try:
             run = runner(
                 panel, matcher_config,
@@ -2662,10 +2677,7 @@ class StrategyBacktestService:
                     (lambda frame: evidence.record_frame("minute_daily_features", frame))
                     if evidence is not None else None
                 ),
-                **adapter.inputs(
-                    s, panel=panel, minute_days=minute_days, params=params, overrides=overrides,
-                    symbols=config.symbols, evidence=evidence, price_basis=config.price_basis,
-                ),
+                **replay_inputs,
             )
         except TiveloError as exc:
             return _err("cancelled" if exc.code == ErrorCode.CANCELLED else str(exc))
@@ -2703,6 +2715,7 @@ class StrategyBacktestService:
             "skipped_days": [str(day) for day in replay.skipped_days[:50]],
             "skipped_day_count": len(replay.skipped_days),
             "dropped_axis_hits": run.dropped_axis_hits,
+            "exit_triggered": len(getattr(replay, "exit_hits", ())),
         }
 
         benchmark_curve = (

@@ -17,6 +17,7 @@ from app.backtest.walkforward import WalkForwardConfig
 from app.backtest.worker import BacktestWorkerError, make_worker_task, run_worker_task
 from app.enriched_generation import bump_enriched_generation, get_enriched_generation
 from app.services.mining_jobs import MiningRunStore
+from tests.st_history_fixtures import write_st_events
 
 
 def _write_worker_strategy(data_dir) -> None:
@@ -63,6 +64,7 @@ MATRIX_STRATEGY = AlwaysEntry()
 
 
 def _write_market_data(data_dir, start: date, days: int = 3) -> None:
+    write_st_events(data_dir, {"600000.SH": False})
     rows = []
     for offset in range(days):
         close = 10.0 + offset
@@ -106,6 +108,7 @@ def _write_mining_market_data(
     liquidity_scale: float = 1.0,
 ) -> None:
     symbols = [f"60000{asset}.SH" for asset in range(assets)]
+    write_st_events(data_dir, dict.fromkeys(symbols, False))
     for offset in range(days):
         current = start + timedelta(days=offset)
         rows = []
@@ -154,10 +157,11 @@ def test_strategy_stream_reuses_published_daily_snapshot_after_source_updates(tm
     from app.tickflow.repository import DataStore, KlineRepository
 
     monkeypatch.setattr(settings, "data_dir", tmp_path)
-    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "other"))
     monkeypatch.setattr(heavy_job_limiter, "_memory_admission_ok", lambda: True)
     monkeypatch.setattr(backtest, "_daily_data_revisions", lambda: {"stock": "before"})
     _write_worker_strategy(tmp_path)
+    write_st_events(tmp_path, {"600000.SH": False})
     days = [date(2025, 7, day) for day in range(1, 5)]
     closes = [10.0, 5.2, 5.4, 5.6]
     raw = pl.DataFrame({

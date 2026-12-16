@@ -12,11 +12,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
+import time
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
+import numpy as np
 import polars as pl
-from tivelo_backtest.legacy.minute_replay import MinuteReplayResult, replay_minute_signals
+from tivelo_contracts.errors import ErrorCode, TiveloError
+from tivelo_backtest.legacy import minute_strategy as tivelo_minute_strategy
+from tivelo_backtest.legacy.minute_replay import (
+    CN_TIMEZONE,
+    MinuteReplayResult,
+    replay_minute_signals,
+)
+from tivelo_backtest.legacy.minute_strategy import (
+    LegacyMinuteResult,
+)
 from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
 
 from app.backtest.dynamic_daily import current_replay
@@ -94,6 +105,12 @@ def _trigger_hhmm(value) -> str:
     return text[-5:] if text else ""
 
 
+@dataclass(frozen=True)
+class MinuteExitHit:
+    trade_date: date
+    symbol: str
+
+
 class MinuteSignalReplayer:
     """逐交易日回放分钟策略, 产出与实盘策略同源的入场命中。"""
 
@@ -114,6 +131,7 @@ class MinuteSignalReplayer:
         symbols: list[str] | None = None,
         evidence=None,
         price_basis: BacktestPriceBasis = "qfq",
+        exit_hits: list[MinuteExitHit] | None = None,
     ) -> dict:
         """注入本机数据、策略和交易规则。回放顺序、价格换算和撮合由引擎统一处理。"""
         repo = self.engine.repo
@@ -191,6 +209,10 @@ class MinuteSignalReplayer:
                     history, result, lambda variant: evaluate(replace(context, history=variant)),
                 )
                 sampled_signal |= first_signal
+            if exit_hits is not None:
+                for hit in result.exit_signal_hits:
+                    if "signal_minute_exit" in hit.get("signals", ()):
+                        exit_hits.append(MinuteExitHit(day, str(hit["symbol"])))
             return result.rows, result.scores
 
         return {
@@ -225,3 +247,169 @@ class MinuteSignalReplayer:
         return replay_minute_signals(
             panel, start=start, end=end, progress_cb=progress_cb, cancel_event=cancel_event, **inputs,
         )
+
+
+def run_minute_backtest(
+    panel: pl.DataFrame,
+    matcher,
+    *,
+    start: date,
+    end: date,
+    exit_hits: list[MinuteExitHit] | None = None,
+    **kwargs,
+) -> LegacyMinuteResult:
+    if exit_hits is None:
+        return tivelo_minute_strategy.run_minute_backtest(
+            panel, matcher, start=start, end=end, **kwargs,
+        )
+    baseline = tivelo_minute_strategy.run_minute_backtest(
+        panel, matcher, start=start, end=end, **kwargs,
+    )
+    if not exit_hits:
+        return baseline
+    exit_hits.clear()
+
+    from tivelo_backtest.legacy.minute_replay import prepare_minute_match
+    from tivelo_backtest.legacy.minute_prices import prepare_minute_panel
+    from tivelo_backtest.legacy.simulator import LegacySimulator
+
+    price_view = kwargs.get("price_view")
+    if price_view is not None:
+        panel = prepare_minute_panel(panel, price_view)
+    observe_panel = kwargs.get("observe_panel")
+    if observe_panel is not None:
+        observe_panel(panel)
+    minute_days = sorted({
+        day for day in kwargs["minute_days"] if start <= day <= end
+    })
+    replay = replay_minute_signals(
+        panel,
+        start=start,
+        end=end,
+        daily_bars=kwargs["daily_bars"],
+        minute_days=minute_days,
+        load_day=kwargs["load_day"],
+        evaluate_day=kwargs["evaluate_day"],
+        limit_for=kwargs["limit_for"],
+        market_timezone=kwargs.get("market_timezone") or CN_TIMEZONE,
+        progress_cb=kwargs.get("progress_cb"),
+        cancel_event=kwargs.get("cancel_event"),
+        price_view=price_view,
+        minute_prices_are_raw=kwargs.get("minute_prices_are_raw", True),
+        resolve_entry=kwargs.get("resolve_entry"),
+        format_time=kwargs.get("format_time"),
+    )
+    unique_exits = tuple(dict.fromkeys(exit_hits))
+    replay.exit_hits = unique_exits
+    if price_view is not None:
+        price_view.check()
+    cancel_event = kwargs.get("cancel_event")
+    if cancel_event is not None and cancel_event.is_set():
+        raise TiveloError(ErrorCode.CANCELLED, "Minute replay was cancelled")
+
+    simulation_end = kwargs.get("simulation_end") or end
+    mode = kwargs.get("mode") or "position"
+    sim_panel = panel.filter(pl.col("date").is_between(start, simulation_end))
+    if sim_panel.is_empty():
+        raise TiveloError(
+            ErrorCode.DATA_COVERAGE_INSUFFICIENT,
+            "No daily bars in the minute simulation range",
+        )
+    exit_delay = int(matcher.exit_fill == "open_t+1")
+    matched = prepare_minute_match(
+        sim_panel,
+        replay.hits,
+        next_open_exit=bool(exit_delay),
+        raw_fills=price_view is not None,
+        checked_intraday=kwargs.get("resolve_entry") is not None,
+        exit_on_entry_seal=bool(kwargs.get("exit_on_entry_seal")),
+        limit_for=kwargs.get("limit_for"),
+    )
+    matched = _add_minute_exit_signals(matched, unique_exits, exit_delay)
+    del sim_panel
+
+    simulate_options = {
+        "progress_cb": kwargs.get("progress_cb"),
+        "cancel_event": cancel_event,
+        "options": kwargs.get("options"),
+    }
+    matcher = replace(matcher, entry_fill="close_t", minute_fill=False)
+    simulator = LegacySimulator()
+    if mode == "full":
+        simulation = simulator.simulate_independent_market_matrix(
+            matched.market, matched.candidate_count, matcher, **simulate_options,
+        )
+    else:
+        simulation = simulator.simulate_market_matrix(
+            matched.market, matcher, **simulate_options,
+        )
+    if cancel_event is not None and cancel_event.is_set():
+        raise TiveloError(ErrorCode.CANCELLED, "Minute replay was cancelled")
+    if price_view is not None:
+        price_view.check()
+        simulation.stats["execution_price_basis"] = "raw_minute_entry_daily_exit"
+        simulation.stats["signal_price_basis"] = "effective_date_reconstruction"
+    execution = simulation.stats.get("execution") or {}
+    execution["buy_limit_up"] = int(execution.get("buy_limit_up", 0)) + replay.buy_limit_up
+    simulation.stats["execution"] = execution
+    return LegacyMinuteResult(
+        simulation,
+        replay,
+        matched.trigger_times,
+        matched.dropped_axis_hits,
+        matched.candidate_count,
+        int(matched.market.entry.size),
+        0.0,
+        0.0,
+    )
+
+
+def _add_minute_exit_signals(matched, exit_hits: tuple[MinuteExitHit, ...], delay: int):
+    market = matched.market
+    present = (
+        np.isfinite(market.open)
+        | np.isfinite(market.high)
+        | np.isfinite(market.low)
+        | np.isfinite(market.close)
+    )
+    time_index = {
+        date.fromisoformat(label[:10]): index
+        for index, label in enumerate(market.timestamp_labels)
+    }
+    asset_index = {symbol: index for index, symbol in enumerate(market.symbols)}
+    exits = market.exit.copy()
+    codes = market.exit_signal_code.copy()
+    times = market.exit_signal_time.copy()
+    signal_ids = list(market.exit_signal_ids)
+    if signal_ids:
+        exit_code = len(signal_ids)
+    else:
+        codes[exits != 0] = -1
+        exit_code = 0
+    signal_ids.append("signal_minute_exit")
+
+    for hit in exit_hits:
+        source = time_index.get(hit.trade_date)
+        column = asset_index.get(hit.symbol)
+        if source is None or column is None:
+            continue
+        target = source
+        if delay:
+            later = np.flatnonzero(present[source + 1:, column])
+            if later.size == 0:
+                continue
+            target = source + 1 + int(later[0])
+        exits[target, column] = 1
+        codes[target, column] = exit_code
+        times[target, column] = target
+
+    for array in (exits, codes, times):
+        array.setflags(write=False)
+    market = replace(
+        market,
+        exit=exits,
+        exit_signal_code=codes,
+        exit_signal_time=times,
+        exit_signal_ids=tuple(signal_ids),
+    )
+    return replace(matched, market=market)

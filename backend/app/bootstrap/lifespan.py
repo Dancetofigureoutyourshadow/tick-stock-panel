@@ -343,6 +343,7 @@ def _bootstrap_strategies_and_monitors(
     strategy_engine = StrategyEngine(
         strategy_dirs=strategy_dirs(store.data_dir),
         override_loader=lambda sid: strategy_config.load_override(store.data_dir, sid),
+        data_dir=store.data_dir,
     )
 
     legacy_migration: dict = {}

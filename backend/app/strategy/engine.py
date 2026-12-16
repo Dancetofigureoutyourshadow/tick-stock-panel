@@ -290,11 +290,13 @@ class StrategyEngine:
         strategy_dirs: list[Path] | None = None,
         *,
         override_loader: Callable[[str], dict] | None = None,
+        data_dir: Path | None = None,
     ):
         self._strategies: dict[str, StrategyDef] = {}
         self.definition_revision = 0
         self._load_errors: list[dict] = []  # 加载失败的策略 [{file, error}]
         self._strategy_dirs = strategy_dirs or []
+        self._data_dir = Path(data_dir) if data_dir is not None else None
         self._realtime_matrices: dict[str, _RealtimeMatrixEntry] = {}
         self._realtime_matrix_lock = threading.RLock()
         self._opening_session = None
@@ -1087,6 +1089,19 @@ class StrategyEngine:
                 df = s.filter_minute_history_fn(history, params, daily=context.daily_history)
             else:
                 df = s.filter_minute_history_fn(history, params)
+            # 卖出信号回放: filter_minute_history 可在结果里加布尔列 exit,
+            # 标出「当日盘中确认卖出」的标的。这些行不是入场候选 (剔除后继续走
+            # 基础过滤/评分), 单独收集到 exit_signal_hits 供回放器写 exit_mask —
+            # 让分钟策略的卖点也能在日K撮合层按 signal 离场, 与日线矩阵口径一致。
+            if df is not None and not df.is_empty() and "exit" in df.columns:
+                exit_mask_col = pl.col("exit").fill_null(False).cast(pl.Boolean)
+                exit_rows = df.filter(exit_mask_col)
+                df = df.filter(~exit_mask_col).drop("exit")
+                if not exit_rows.is_empty():
+                    exit_signal_hits.extend([
+                        {"symbol": str(symbol), "signals": ["signal_minute_exit"]}
+                        for symbol in exit_rows.get_column("symbol").cast(pl.Utf8).unique().to_list()
+                    ])
             # 基础过滤/展示列 (name/total_shares/change_pct 等) 来自 enriched 快照,
             # 在命中结果上事后联表, 避免把 enriched 列铺到全市场分钟行上。
             if current is not None and not current.is_empty():
@@ -1146,7 +1161,7 @@ class StrategyEngine:
 
         # Stage 1: 基础过滤（enabled 默认开启; 显式 enabled=false 才跳过）
         if bf and bf.get("enabled", True):
-            df = self._apply_basic_filter(df, bf)
+            df = self._apply_basic_filter(df, bf, as_of)
 
         # Pool 过滤
         if pool:
@@ -1832,27 +1847,43 @@ class StrategyEngine:
     @staticmethod
     def _basic_filter_expr(df: pl.DataFrame, bf: dict) -> pl.Expr | None:
         """构建基础过滤表达式。回测可复用为买入候选 mask，不删除行情行。"""
+        from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
+
+        from app.backtest.dynamic_daily import REPLAY_SCALE
+
         exprs: list[pl.Expr] = []
+        price_bounds = any(
+            bf.get(f"{prefix}_{bound}") is not None
+            for prefix in ("price", "market_cap", "float_cap")
+            for bound in ("min", "max")
+        )
+        adjusted = LEGACY_PRICE_SCALE in df.columns or REPLAY_SCALE in df.columns
+        price = pl.col("close")
+        if adjusted and price_bounds:
+            if "raw_close" not in df.columns:
+                raise ValueError("复权回测基础过滤缺少 raw_close，不能用复权 close 代替原始价格")
+            price = pl.col("raw_close")
+            exprs.append(price.is_finite() & (price > 0))
         if bf.get("price_min") is not None:
-            exprs.append(pl.col("close") >= bf["price_min"])
+            exprs.append(price >= bf["price_min"])
         if bf.get("price_max") is not None:
-            exprs.append(pl.col("close") <= bf["price_max"])
+            exprs.append(price <= bf["price_max"])
         if bf.get("market_cap_min") is not None and "total_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("total_shares") >= bf["market_cap_min"]
+                price * pl.col("total_shares") >= bf["market_cap_min"]
             )
         if bf.get("market_cap_max") is not None and "total_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("total_shares") <= bf["market_cap_max"]
+                price * pl.col("total_shares") <= bf["market_cap_max"]
             )
         # 流通市值
         if bf.get("float_cap_min") is not None and "float_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("float_shares") >= bf["float_cap_min"]
+                price * pl.col("float_shares") >= bf["float_cap_min"]
             )
         if bf.get("float_cap_max") is not None and "float_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("float_shares") <= bf["float_cap_max"]
+                price * pl.col("float_shares") <= bf["float_cap_max"]
             )
         if bf.get("amount_min") is not None:
             exprs.append(pl.col("amount") >= bf["amount_min"])
@@ -1863,8 +1894,10 @@ class StrategyEngine:
             exprs.append(pl.col("turnover_rate") >= bf["turnover_min"])
         if bf.get("turnover_max") is not None and "turnover_rate" in df.columns:
             exprs.append(pl.col("turnover_rate") <= bf["turnover_max"])
-        if bf.get("exclude_st") and "name" in df.columns:
-            exprs.append(~pl.col("name").str.contains("(?i)ST|\\*ST|退"))
+        if bf.get("exclude_st"):
+            from app.risk_warning import exclude_st_expr
+
+            exprs.append(exclude_st_expr(df.columns))
         # 板块过滤
         boards = bf.get("boards")
         if boards and isinstance(boards, list) and len(boards) > 0:
@@ -1896,9 +1929,13 @@ class StrategyEngine:
             return pl.all_horizontal(exprs)
         return None
 
-    @staticmethod
-    def _apply_basic_filter(df: pl.DataFrame, bf: dict) -> pl.DataFrame:
+    def _apply_basic_filter(self, df: pl.DataFrame, bf: dict, as_of: date) -> pl.DataFrame:
         """Stage 1: 基础参数过滤"""
+        if bf.get("exclude_st") and not {"is_st", "is_delisted"} <= set(df.columns):
+            from app.risk_warning import attach_st_status
+
+            data_dir = self._data_dir or self._user_data_dir()
+            df = attach_st_status(df, data_dir=data_dir, today=as_of)
         expr = StrategyEngine._basic_filter_expr(df, bf)
         if expr is not None:
             return df.filter(expr)
@@ -1907,7 +1944,7 @@ class StrategyEngine:
     # 分钟策略命中行需要从事后联表补齐的 enriched 列: 基础过滤引用 + 前端展示。
     # close 不在列 — 分钟策略输出的 close 是最后一根分钟K收盘价, 优先于日线快照。
     MINUTE_JOIN_COLUMNS: tuple[str, ...] = (
-        "name", "total_shares", "float_shares", "amount",
+        "name", "is_st", "is_delisted", "total_shares", "float_shares", "amount",
         "turnover_rate", "change_pct", "pre_close",
     )
 

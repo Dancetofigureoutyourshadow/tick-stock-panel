@@ -24,11 +24,11 @@ if HAS_SHARED_RESEARCH:
     from tivelo_backtest.legacy.daily_prices import BackwardAdjustment as _Adjustment
 
 
-    class BackwardAdjustment(_Adjustment):
+    class _BackwardAdjustment(_Adjustment):
         def __init__(self, root: Path, asset_type: str):
             super().__init__(*_load_factor_frames(root, asset_type, positive_only=True))
 else:
-    class BackwardAdjustment:
+    class _BackwardAdjustment:
         """Project forward-adjusted input with the factors used by the daily pipeline.
 
         QFQ = raw × cumulative / total. HFQ = QFQ × total. The cumulative
@@ -92,3 +92,40 @@ else:
                 values.setflags(write=False)
             fields = MappingProxyType({**market.fields, LEGACY_PRICE_SCALE: scales})
             return replace(market, **prices, fields=fields)
+
+
+class BackwardAdjustment(_BackwardAdjustment):
+    def panel(self, panel: pl.DataFrame) -> pl.DataFrame:
+        if panel.is_empty():
+            return panel
+        if "raw_close" not in panel.columns:
+            raise ValueError("后复权回测缺少 raw_close，请先同步原始日线并重算指标")
+        invalid = panel.filter(
+            pl.col("close").is_finite()
+            & (~pl.col("raw_close").is_finite() | (pl.col("raw_close") <= 0)).fill_null(True)
+        )
+        if invalid.height:
+            row = invalid.select("symbol", "date").row(0, named=True)
+            raise ValueError(f"后复权回测 raw_close 无效: {row['symbol']} 在 {row['date']}")
+        projected = super().panel(panel)
+        if LEGACY_PRICE_SCALE not in projected.columns:
+            projected = projected.with_columns(pl.lit(1.0).alias(LEGACY_PRICE_SCALE))
+        return projected
+
+    def matrix(self, market: MarketDataMatrix) -> MarketDataMatrix:
+        raw = market.field("raw_close")
+        invalid = np.isfinite(market.close) & (~np.isfinite(raw) | (raw <= 0))
+        if invalid.any():
+            row, column = np.argwhere(invalid)[0]
+            raise ValueError(
+                f"后复权回测 raw_close 无效: {market.symbols[column]} 在 {market.timestamp_labels[row]}"
+            )
+        projected = super().matrix(market)
+        if LEGACY_PRICE_SCALE in projected.fields:
+            return projected
+        scales = np.ones(projected.shape, dtype=np.float32)
+        scales.setflags(write=False)
+        return replace(
+            projected,
+            fields=MappingProxyType({**projected.fields, LEGACY_PRICE_SCALE: scales}),
+        )

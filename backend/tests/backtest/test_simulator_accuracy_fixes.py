@@ -279,6 +279,9 @@ def test_hold_limit_up_and_close_tp_consistent_across_qfq_hfq_and_dynamic(
         "float_shares": [1e8],
         "total_shares": [2e8],
     }).write_parquet(instruments)
+    from tests.st_history_fixtures import write_st_events
+
+    write_st_events(tmp_path, {"600000.SH": False})
 
     factor_path = tmp_path / "adj_factor" / "all.parquet"
     factor_path.parent.mkdir()

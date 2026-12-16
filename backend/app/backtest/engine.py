@@ -365,7 +365,9 @@ class BacktestEngine:
         raw_execution_quotes: pl.DataFrame | None = None,
     ) -> pl.DataFrame:
         """按解析后的依赖加载窄基础列并计算回测所需特征。"""
-        columns = sorted(feature_plan.base_columns)
+        columns = sorted(
+            set(feature_plan.base_columns) | ({"raw_close"} if price_basis == "hfq" else set())
+        )
         generation = None
         if self.snapshot is not None:
             df = self.snapshot.read_panel(self.repo, symbols, start, end, columns)
@@ -526,6 +528,8 @@ class BacktestEngine:
             | set(feature_plan.instrument_columns)
             | set(feature_plan.matrix_columns)
         )
+        if price_basis == "hfq":
+            field_columns.add("raw_close")
         # 扩展时序数值字段不进 parquet 解析 (enriched 只落 14 存储列), 矩阵构建后
         # 按 (日期, 标的) 对齐现场注入 — 与财务因子 attach 同构。快照模式/字符串
         # 字段/未注册名在此拦截 (快照回看历史 = 未来函数)。
@@ -547,7 +551,7 @@ class BacktestEngine:
             panel = self.snapshot.read_panel(self.repo, symbols, start, end, field_columns)
             market = load_market_data_matrix_from_daily_panel(
                 panel, start, end, field_columns=field_columns, instruments=instruments,
-                cancel_event=cancel_event,
+                cancel_event=cancel_event, data_dir=self.repo.store.data_dir,
             )
             return self._attach_market_fields(market, feature_plan, ext_wanted)
 
@@ -599,6 +603,7 @@ class BacktestEngine:
                     ),
                     source_generation=cache_generation,
                     cancel_event=cancel_event,
+                    **({"require_raw_close": True} if price_basis == "hfq" else {}),
                 )
                 if price_basis == "hfq":
                     market = BackwardAdjustment(self.repo.store.data_dir, asset_type).matrix(market)

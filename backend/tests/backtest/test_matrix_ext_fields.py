@@ -80,6 +80,9 @@ def _write_ext_timeseries(data_dir: Path, rows: list[dict]) -> None:
 @pytest.fixture()
 def data_dir(tmp_path: Path) -> Path:
     _write_enriched(tmp_path)
+    from tests.st_history_fixtures import write_st_events
+
+    write_st_events(tmp_path, dict.fromkeys(SYMS, False))
     _write_ext_config(tmp_path, "ext_demo", "timeseries", [
         {"name": "rank", "dtype": "int", "label": "排名"},
         {"name": "sname", "dtype": "string", "label": "名称"},

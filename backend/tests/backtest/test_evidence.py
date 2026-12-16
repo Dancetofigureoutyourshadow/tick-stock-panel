@@ -44,6 +44,9 @@ def service_factory(tmp_path, monkeypatch):
         "symbol": ["600000.SH", "000001.SZ"], "name": ["A", "B"],
         "float_shares": [1e8, 2e8], "total_shares": [2e8, 4e8],
     }).write_parquet(instruments)
+    from tests.st_history_fixtures import write_st_events
+
+    write_st_events(tmp_path, {"600000.SH": False, "000001.SZ": False})
     strategies = tmp_path / "strategies" / "custom"
     strategies.mkdir(parents=True)
     store = DataStore(tmp_path)

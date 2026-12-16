@@ -27,6 +27,7 @@ from app.backtest import dynamic_daily
 from app.backtest.engine import BacktestEngine
 from app.backtest.strategy import StrategyBacktestConfig, StrategyBacktestService
 from app.strategy.engine import StrategyEngine
+from tests.st_history_fixtures import write_st_events
 
 # ── 测试策略: 内置因果性守卫 ──────────────────────────────────────
 # 命中条件: 当日某分钟 close > T-1 close * 1.05, 触发分钟 = 首根满足条件的K。
@@ -69,6 +70,64 @@ def filter_minute_history(df, params, *, daily=None):
             pl.col("close"),
         )
     )
+'''
+
+# ── 测试策略: 卖出信号 (exit 列) ─────────────────────────────────
+# 入场同 ping (>T-1 close*1.05); 卖出信号: 当日某分钟 close < T-1 close*0.98,
+# 用布尔列 exit 标出。用于验证分钟策略的卖点能被回放为日K矩阵的 signal 离场。
+TEST_EXIT_STRATEGY_SOURCE = '''
+import polars as pl
+
+META = {
+    "id": "test_minute_exit_ping",
+    "name": "test_minute_exit_ping",
+    "asset_types": ["stock"],
+    "timeframes": ["1m"],
+    "daily_history_bars": 5,
+    "order_by": "close",
+    "descending": True,
+    "limit": 100,
+}
+EXECUTION_BACKEND = "minute_filter"
+
+_EMPTY_SCHEMA = {
+    "symbol": pl.Utf8, "close": pl.Float64,
+    "last_datetime": pl.Datetime("us"), "exit": pl.Boolean,
+}
+
+
+def filter_minute_history(df, params, *, daily=None):
+    if daily is None or daily.is_empty():
+        return pl.DataFrame(schema=_EMPTY_SCHEMA)
+    trigger_day = df.select(pl.col("datetime").max()).item().date()
+    if daily.get_column("date").max() >= trigger_day:
+        return pl.DataFrame(schema=_EMPTY_SCHEMA)
+    prev = (
+        daily.sort("date").group_by("symbol").last()
+        .select(pl.col("symbol"), pl.col("close").alias("prev_close"))
+    )
+    joined = df.join(prev, on="symbol", how="inner").sort("datetime")
+    if joined.is_empty():
+        return pl.DataFrame(schema=_EMPTY_SCHEMA)
+    entry = (
+        joined.filter(pl.col("close") > pl.col("prev_close") * 1.05)
+        .group_by("symbol").first()
+        .select(
+            pl.col("symbol"), pl.col("close"),
+            pl.col("datetime").alias("last_datetime"),
+            pl.lit(False).alias("exit"),
+        )
+    )
+    exit_ = (
+        joined.filter(pl.col("close") < pl.col("prev_close") * 0.98)
+        .group_by("symbol").first()
+        .select(
+            pl.col("symbol"), pl.col("close"),
+            pl.col("datetime").alias("last_datetime"),
+            pl.lit(True).alias("exit"),
+        )
+    )
+    return pl.concat([entry, exit_], how="vertical")
 '''
 
 
@@ -166,11 +225,15 @@ class _FakeMinuteRepo:
 
 def _make_service(
     tmp_path: Path, panel: pl.DataFrame, minute_frames: dict[date, pl.DataFrame],
+    *, extra_strategies: dict[str, str] | None = None,
 ) -> StrategyBacktestService:
     strat_dir = tmp_path / "strategies"
     strat_dir.mkdir(exist_ok=True)
     (strat_dir / "test_minute_ping.py").write_text(TEST_STRATEGY_SOURCE, encoding="utf-8")
-    strategy_engine = StrategyEngine(strategy_dirs=[strat_dir])
+    for fname, source in (extra_strategies or {}).items():
+        (strat_dir / fname).write_text(source, encoding="utf-8")
+    write_st_events(tmp_path, dict.fromkeys(panel["symbol"].unique().to_list(), False))
+    strategy_engine = StrategyEngine(strategy_dirs=[strat_dir], data_dir=tmp_path)
 
     repo = _FakeMinuteRepo(minute_frames)
     bt_engine = BacktestEngine(repo)
@@ -259,6 +322,17 @@ def test_entry_at_trigger_minute_price(scenario):
     expected_price = round(prev_close * 1.07, 3)
     assert trade["entry_price"] == pytest.approx(expected_price, abs=1e-6)
     assert trade["entry_date"].startswith(f"{days['t1']} 09:35")
+
+
+def test_minute_status_uses_replay_date_and_local_history(scenario, tmp_path, monkeypatch):
+    from app.config import settings
+
+    service, _, days, _ = scenario
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "other")
+    write_st_events(tmp_path, {"000001.SZ": False, "600000.SH": False}, day=days["t2"])
+    result = service.run(_config(days["t1"], days["t4"]))
+    assert not result.error, result.error
+    assert [trade["symbol"] for trade in result.trades] == ["600000.SH"]
 
 
 def test_daily_window_strictly_before_trigger_day(scenario):
@@ -714,3 +788,85 @@ def test_ex_div_day_limit_up_uses_exchange_reference(tmp_path, price_basis):
         assert entries[0]["entry_price"] == pytest.approx(7.45 / f_today, abs=0.01)
     execution = result.stats.get("execution", {})
     assert execution.get("buy_limit_up", 0) >= 1
+
+
+def test_exit_signal_replayed_via_signal_exit(tmp_path):
+    """分钟策略的卖出信号回放: filter_minute_history 输出的 exit 行 → 日K矩阵 signal 离场。
+
+    事件: t1 盘中拉升触发入场; t3 盘中跌破 T-1 收盘 2% 触发卖出信号。卖出信号
+    经 exit_delay_bars=1 递延, 由日K撮合层按 open_t+1 成交 — exit_reason="signal",
+    不被 max_hold (此处显式关闭) 冒充, 证明卖出信号确实参与了回放。
+    """
+    days = _trading_days(30)
+    t1, t2, t3, t4 = days[-4], days[-3], days[-2], days[-1]
+    symbols = ["000001.SZ"]
+    panel = _daily_panel(days, symbols)
+
+    def _prev_close(before: date) -> float:
+        return panel.filter(
+            (pl.col("symbol") == "000001.SZ") & (pl.col("date") < before)
+        ).sort("date").get_column("close")[-1]
+
+    minute_frames = {
+        t1: _minute_frame(t1, [
+            ("000001.SZ", "09:31", round(_prev_close(t1) * 1.005, 3)),
+            ("000001.SZ", "09:35", round(_prev_close(t1) * 1.07, 3)),  # 入场
+        ]),
+        t2: _minute_frame(t2, [
+            ("000001.SZ", "09:31", round(_prev_close(t2) * 1.002, 3)),  # 无动作
+        ]),
+        t3: _minute_frame(t3, [
+            ("000001.SZ", "09:40", round(_prev_close(t3) * 0.97, 3)),  # 卖出信号
+        ]),
+    }
+    service = _make_service(
+        tmp_path, panel, minute_frames,
+        extra_strategies={"test_minute_exit_ping.py": TEST_EXIT_STRATEGY_SOURCE},
+    )
+    cfg = _config(t1, t4, strategy_id="test_minute_exit_ping",
+                  overrides={"max_hold_days": None})
+    result = service.run(cfg)
+    assert not result.error, result.error
+
+    trades = [t for t in result.trades if t["symbol"] == "000001.SZ"]
+    assert len(trades) == 1, f"应只有一笔 (入场 t1, 卖出信号 t3), 实得 {trades}"
+    trade = trades[0]
+    assert trade["entry_date"].startswith(f"{t1} 09:35")
+    # 卖出信号在 t3 产生, exit_delay_bars=1 → t4 open 成交
+    assert trade["exit_reason"] == "signal", trade["exit_reason"]
+    assert str(trade["exit_date"])[:10] == str(t4)
+    next_open = panel.filter(
+        (pl.col("symbol") == "000001.SZ") & (pl.col("date") == t4)
+    ).get_column("open")[0]
+    assert trade["exit_price"] == pytest.approx(next_open, abs=1e-6)
+    # 回放统计: 卖出命中被记为 1 次 (仅 t3 触发)
+    replay_stats = result.stats.get("minute_replay", {})
+    assert replay_stats.get("exit_triggered", 0) >= 1
+
+
+def test_exit_rows_not_treated_as_entries(tmp_path):
+    """exit 行必须与入场候选分离: 同一天既无入场条件时, exit 行不得变成建仓。"""
+    days = _trading_days(30)
+    t1, t2, t3, t4 = days[-4], days[-3], days[-2], days[-1]
+    panel = _daily_panel(days, ["000001.SZ"])
+
+    def _prev_close(before: date) -> float:
+        return panel.filter(
+            (pl.col("symbol") == "000001.SZ") & (pl.col("date") < before)
+        ).sort("date").get_column("close")[-1]
+
+    # 只有 t3 有卖出信号 (价格下跌), 全程无 >5% 的入场拉升
+    minute_frames = {
+        t1: _minute_frame(t1, [("000001.SZ", "09:31", round(_prev_close(t1) * 1.001, 3))]),
+        t2: _minute_frame(t2, [("000001.SZ", "09:31", round(_prev_close(t2) * 1.001, 3))]),
+        t3: _minute_frame(t3, [("000001.SZ", "09:40", round(_prev_close(t3) * 0.97, 3))]),
+        t4: _minute_frame(t4, [("000001.SZ", "09:31", round(_prev_close(t4) * 1.001, 3))]),
+    }
+    service = _make_service(
+        tmp_path, panel, minute_frames,
+        extra_strategies={"test_minute_exit_ping.py": TEST_EXIT_STRATEGY_SOURCE},
+    )
+    result = service.run(_config(t1, t4, strategy_id="test_minute_exit_ping",
+                                 overrides={"max_hold_days": None}))
+    # 有卖出信号但无入场信号 → 不得产生任何成交 ("未产生买入信号" 明确报错)
+    assert not result.trades

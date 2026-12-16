@@ -20,6 +20,7 @@ from app.backtest.engine import BacktestEngine
 from app.backtest.matrix import build_market_data_matrix
 from app.backtest.strategy import StrategyBacktestConfig, StrategyBacktestService
 from app.strategy.engine import StrategyEngine
+from tests.st_history_fixtures import write_st_events
 
 
 def _synthetic_panel() -> pl.DataFrame:
@@ -53,8 +54,9 @@ class _RepoStub:
         return pl.DataFrame()
 
 
-def _make_service(panel: pl.DataFrame, builtin: Path, comp_dir: Path):
+def _make_service(panel: pl.DataFrame, builtin: Path, comp_dir: Path, data_dir: Path):
     """构造 StrategyBacktestService, 用 monkeypatch 的数据加载。"""
+    write_st_events(data_dir, dict.fromkeys(panel["symbol"].unique().to_list(), False))
     bt_engine = BacktestEngine(_RepoStub())
 
     def _load_mdm(self, symbols, start, end, feature_plan, asset_type="stock", **kw):
@@ -62,7 +64,9 @@ def _make_service(panel: pl.DataFrame, builtin: Path, comp_dir: Path):
         if symbols:
             df = df.filter(pl.col("symbol").is_in(symbols))
         cols = [c for c in sorted(set(feature_plan.base_columns)) if c in df.columns]
-        return build_market_data_matrix(df.select(cols), field_columns=feature_plan.matrix_columns)
+        return build_market_data_matrix(
+            df.select(cols), field_columns=feature_plan.matrix_columns, data_dir=data_dir,
+        )
 
     bt_engine.load_market_data_matrix_for_backtest = _load_mdm.__get__(bt_engine)
     strategy_engine = StrategyEngine(strategy_dirs=[builtin, comp_dir])
@@ -97,7 +101,7 @@ def composite_setup(tmp_path):
     comp_dir.mkdir(parents=True)
     _write_composite(comp_dir, "custom_e2e_blend", [("ma_golden_cross", 0.5), ("macd_golden", 0.5)])
     panel = _synthetic_panel()
-    svc = _make_service(panel, builtin, comp_dir)
+    svc = _make_service(panel, builtin, comp_dir, tmp_path)
     return svc, comp_dir
 
 

@@ -984,6 +984,8 @@ export interface StrategyDetail {
   order_by: string
   descending: boolean
   limit: number
+  /** 策略自身实际最大持仓；未声明时由回测参数控制，通用上限为 10。 */
+  max_positions?: number | null
   // 叠加策略(composite)专属: 子策略列表与合并模式。非 composite 时为 null。
   composite_children?: CompositeChildInfo[] | null
 }

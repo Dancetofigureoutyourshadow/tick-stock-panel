@@ -476,6 +476,43 @@ it('支持切换未来数据检查开关并在运行回测时透传 audit_future
   }))
 })
 
+it('新回测默认五只持仓并限制在一到十只', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({
+    presets: libraryStrategies,
+    load_errors: [],
+    legacy_migration: undefined,
+  })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0], params: [], params_defaults: {}, basic_filter: {}, scoring: {},
+    scoring_directions: {}, entry_signals: [], exit_signals: [], asset_types: ['stock'],
+    timeframes: ['1d'], max_positions: 7,
+  } as StrategyDetail)
+  vi.mocked(startBacktest).mockClear()
+  storage.strategyBacktestLast.set({
+    selectedStrategy: 'grouped',
+    symbols: '600000.SH',
+    start: '2024-01-02',
+    end: '2024-01-12',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+
+  const maxPositionsInput = [...host.querySelectorAll<HTMLInputElement>('input')]
+    .find(input => input.closest('div')?.querySelector('label')?.textContent?.includes('最大持仓数'))!
+  expect(maxPositionsInput.value).toBe('5')
+  expect(maxPositionsInput.min).toBe('1')
+  expect(maxPositionsInput.max).toBe('10')
+  expect(maxPositionsInput.closest('div')?.textContent).toContain('策略上限 7')
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(maxPositionsInput, '99')
+    maxPositionsInput.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ max_positions: 10 }))
+})
+
 it('支持在回测配置中切换涨停锁仓与止盈时机并透传 overrides', async () => {
   const { api } = await import('@/lib/api')
   vi.mocked(api.dataStatus).mockResolvedValue(busy)

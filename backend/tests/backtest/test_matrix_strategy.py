@@ -658,7 +658,7 @@ def test_covering_matrix_cache_reuses_wider_dates_and_fields(tmp_path):
     assert narrow.cache_status == "covering"
     assert narrow.cache_path == broad.cache_path
     assert narrow.timestamp_labels == tuple(value.isoformat() for value in days[1:3])
-    assert set(narrow.fields) == {"raw_close"}
+    assert set(narrow.fields) == {"raw_close", "is_st", "is_delisted"}
     assert isinstance(narrow.close, np.memmap)
     assert not narrow.close.flags.writeable
     assert len(list(cache_root.glob("v*-*"))) == 1

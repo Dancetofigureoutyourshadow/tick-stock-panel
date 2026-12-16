@@ -1042,7 +1042,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const [fees, setFees] = useState(saved?.fees ?? '2')
   const [stampTax, setStampTax] = useState(saved?.stampTax ?? '1')
   const [slippage, setSlippage] = useState(saved?.slippage ?? '5')
-  const [maxPositions, setMaxPositions] = useState(saved?.maxPositions ?? '10')
+  const [maxPositions, setMaxPositions] = useState(saved?.maxPositions ?? '5')
   const [maxExposure, setMaxExposure] = useState(saved?.maxExposure ?? '100')
   const [initialCapital, setInitialCapital] = useState(saved?.initialCapital ?? '1000000')
   const [positionSizing, setPositionSizing] = useState<'equal' | 'score_weight' | 'policy'>(saved?.positionSizing ?? 'equal')
@@ -1404,7 +1404,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       commission_pct: Number(fees) / 10000,
       stamp_tax_pct: Number(stampTax) / 1000,
       slippage_bps: Number(slippage),
-      max_positions: Number(maxPositions),
+      max_positions: Math.min(10, Math.max(1, Math.round(Number(maxPositions) || 5))),
       max_exposure_pct: Number(maxExposure) / 100,
       initial_capital: Number(initialCapital),
       position_sizing: (isPostAuction || hasMinuteExit) && positionSizing === 'policy' ? 'equal' : positionSizing,
@@ -2250,8 +2250,10 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-secondary">最大持仓数</label>
-                <input type="number" value={maxPositions} onChange={e => setMaxPositions(e.target.value)}
+                <label className="mb-1 block text-[11px] text-secondary">
+                  最大持仓数{detail?.max_positions ? `（策略上限 ${Math.min(10, detail.max_positions)}）` : ''}
+                </label>
+                <input type="number" min={1} max={10} value={maxPositions} onChange={e => setMaxPositions(e.target.value)}
                   className={INPUT_CLS} />
               </div>
               <div>

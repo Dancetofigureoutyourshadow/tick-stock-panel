@@ -1188,6 +1188,25 @@ def set_review_push_channels(channels: list[str]) -> list[str]:
     return cleaned
 
 
+def get_auction_push_schedule() -> dict:
+    """盘前风向标推送调度 {"enabled": False, "hour": 9, "minute": 25}。默认关闭。"""
+    d = load().get("auction_push_schedule", {"enabled": False, "hour": 9, "minute": 25})
+    return {
+        "enabled": bool(d.get("enabled", False)),
+        "hour": d.get("hour", 9),
+        "minute": d.get("minute", 25),
+    }
+
+
+def set_auction_push_schedule(enabled: bool, hour: int, minute: int) -> dict:
+    """保存盘前推送开关与时间; enabled=False 时保留时间, 下次开启沿用。"""
+    h = max(0, min(23, hour))
+    m = max(0, min(59, minute))
+    sched = {"enabled": bool(enabled), "hour": h, "minute": m}
+    save({"auction_push_schedule": sched})
+    return sched
+
+
 REVIEW_PUSH_MODES = frozenset({"auto", "manual"})
 
 

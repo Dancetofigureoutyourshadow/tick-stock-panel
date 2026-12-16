@@ -2,6 +2,7 @@
 
 调度:
   09:10 盘前 — 同步个股维表 instruments (全量覆盖)
+  盘前 HH:MM — 风向标名单推送 (时间由偏好决定, 默认 09:25)
   15:35 盘后 — 日K同步 + 增量除权因子 + enriched 计算 + 刷新视图
   (默认 15:35: 盘后固定价 15:30 终止 + 供应商日线定稿缓冲, 见 preferences)
 
@@ -1113,6 +1114,7 @@ def _scheduled_pipeline_task(pipeline_fn) -> None:
 # ================================================================
 
 REVIEW_JOB_ID = "scheduled_review"
+AUCTION_PUSH_JOB_ID = "auction_benchmark_push"
 
 
 async def _run_scheduled_review(repo) -> None:
@@ -1320,6 +1322,80 @@ def _maybe_push_review(content: str, meta: dict) -> None:
         logger.warning("review push error: %s", e)
 
 
+def _maybe_push_auction_benchmark(repo: KlineRepository) -> None:
+    """盘前 09:25 推送风向标名单; 开关独立, 渠道复用复盘已配置的飞书/邮件。
+
+    失败静默, 不影响调度与主流程; 名单读取仍走 auction_benchmark 服务(缓存优先)。
+    """
+    if not _prefs.get_auction_push_schedule()["enabled"]:
+        return
+    channels = _prefs.get_review_push_channels()
+    if not channels:
+        return
+    # 非交易日不推送: 周末零成本直判, 节假日由交易日探针判定 (None=未知时照常推送)
+    try:
+        from app.services import trading_day
+
+        if trading_day.is_trading_day() is False:
+            logger.info("auction push skipped: 非交易日 (休市)")
+            return
+    except Exception as e:  # noqa: BLE001
+        logger.warning("auction push 交易日判定失败, 按交易日处理: %s", e)
+    try:
+        from app import secrets_store
+        from app.services import auction_benchmark, email_adapter, webhook_adapter
+
+        payload = auction_benchmark.get_auction_benchmark(repo.store.data_dir, cn_today())
+        if payload.get("state") not in ("ok", "fallback_prev"):
+            logger.info("auction push skipped: %s", payload.get("state"))
+            return
+        items = payload.get("items") or []
+        if not items:
+            logger.info("auction push skipped: empty list")
+            return
+        trade_date = payload.get("trade_date") or ""
+        lines = []
+        for item in items:
+            name = item.get("name") or item.get("thscode") or ""
+            gap = item.get("auction_pct")
+            gap_text = f"{gap:+.2f}%" if isinstance(gap, (int, float)) else "—"
+            tags = " ".join(item.get("tags") or [])
+            lines.append(f"- {name} ({item.get('thscode') or ''}) 竞价 {gap_text}" + (f" · {tags}" if tags else ""))
+        body = "\n".join(lines)
+
+        for ch in channels:
+            if ch == "feishu":
+                url = _prefs.get_feishu_webhook_url()
+                if not url:
+                    continue
+                ok = webhook_adapter.send_feishu_card(
+                    url, "盘前风向标", trade_date, body, _prefs.get_feishu_webhook_secret())
+                logger.info("auction push(feishu) %s", "sent" if ok else "failed")
+            elif ch == "email":
+                config = _prefs.get_email_smtp_config()
+                if not email_adapter.is_configured(config):
+                    continue
+                ok = email_adapter.send_email(
+                    config, secrets_store.get_email_smtp_password(),
+                    "盘前风向标 " + trade_date, trade_date + "\n\n" + body)
+                logger.info("auction push(email) %s", "sent" if ok else "failed")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("auction push error: %s", e)
+
+
+def _register_auction_push_job(scheduler, repo, hour: int, minute: int) -> None:
+    """注册/更新盘前风向标推送 job(工作日, Asia/Shanghai), 启动时与改配置时共用。"""
+    scheduler.add_job(
+        _maybe_push_auction_benchmark,
+        args=[repo],
+        trigger=CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute,
+                            timezone="Asia/Shanghai"),
+        id=AUCTION_PUSH_JOB_ID,
+        misfire_grace_time=600,
+        replace_existing=True,
+    )
+
+
 def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
     """注册/更新定时复盘 job(工作日 mon-fri, Asia/Shanghai)。
 
@@ -1371,6 +1447,11 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         misfire_grace_time=1800,
         replace_existing=True,
     )
+
+    # 盘前: 风向标名单推送 (时间由偏好决定, 默认 09:25)
+    auction_sched = _prefs.get_auction_push_schedule()
+    if auction_sched["enabled"]:
+        _register_auction_push_job(scheduler, repo, auction_sched["hour"], auction_sched["minute"])
 
     # 盘后: 日 K + enriched（时间由偏好决定）
     def _pipeline_then_refresh(on_progress=None):

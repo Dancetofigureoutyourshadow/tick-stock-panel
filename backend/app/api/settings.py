@@ -722,6 +722,7 @@ def get_preferences() -> dict:
         "depth_finalize_time": preferences.get_depth_finalize_time(),
         "review_schedule": preferences.get_review_schedule(),
         "review_push_channels": preferences.get_review_push_channels(),
+        "auction_push_schedule": preferences.get_auction_push_schedule(),
         "review_push_mode": preferences.get_review_push_mode(),
         "market_recap_system_prompt": preferences.get_market_recap_system_prompt(),
         # 界面偏好 (通知弹窗/声效/语音播报/外链模板/界面缩放): 历史只存 localStorage,
@@ -2504,6 +2505,36 @@ def update_review_push(req: ReviewPushIn) -> dict:
     if req.mode is not None:
         mode = preferences.set_review_push_mode(req.mode)
     return {"review_push_channels": saved, "review_push_mode": mode}
+
+
+class AuctionPushIn(BaseModel):
+    enabled: bool
+    hour: int | None = None
+    minute: int | None = None
+
+
+@router.put("/preferences/auction-push")
+def update_auction_push(request: Request, req: AuctionPushIn) -> dict:
+    """盘前风向标推送开关与时间; 渠道复用已配置的飞书/邮箱(review_push_channels)。"""
+    from app.jobs.daily_pipeline import AUCTION_PUSH_JOB_ID, _register_auction_push_job
+    from app.services import preferences
+
+    cur = preferences.get_auction_push_schedule()
+    sched = preferences.set_auction_push_schedule(
+        req.enabled,
+        req.hour if req.hour is not None else cur["hour"],
+        req.minute if req.minute is not None else cur["minute"],
+    )
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler:
+        if sched["enabled"]:
+            _register_auction_push_job(scheduler, request.app.state.repo, sched["hour"], sched["minute"])
+        else:
+            try:
+                scheduler.remove_job(AUCTION_PUSH_JOB_ID)
+            except Exception:
+                pass
+    return {"auction_push_schedule": sched}
 
 
 class MarketRecapPromptIn(BaseModel):

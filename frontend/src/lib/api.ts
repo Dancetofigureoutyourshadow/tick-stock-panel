@@ -2620,6 +2620,7 @@ export interface Preferences {
   depth_finalize_time: { hour: number; minute: number }
   review_schedule: { enabled: boolean; hour: number; minute: number }
   review_push_channels: string[]
+  auction_push_schedule: { enabled: boolean; hour: number; minute: number }
   review_push_mode?: 'auto' | 'manual'
   /** 用户自定义复盘系统提示词；空串 = 使用内置默认模板 */
   market_recap_system_prompt?: string
@@ -3546,6 +3547,11 @@ export const api = {
     }),
   updateReviewSchedule: (enabled: boolean, hour: number, minute: number) =>
     request<{ enabled: boolean; hour: number; minute: number }>('/api/settings/preferences/review-schedule', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled, hour, minute }),
+    }),
+  updateAuctionPush: (enabled: boolean, hour: number, minute: number) =>
+    request<{ auction_push_schedule: { enabled: boolean; hour: number; minute: number } }>('/api/settings/preferences/auction-push', {
       method: 'PUT',
       body: JSON.stringify({ enabled, hour, minute }),
     }),

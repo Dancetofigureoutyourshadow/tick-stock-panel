@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useQuery, type UseQueryResult } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import {
-  Activity, ChevronRight, Compass, FlaskConical, HelpCircle, History, Power,
+  Activity, ChevronLeft, ChevronRight, Compass, FlaskConical, HelpCircle, History, Power,
   RefreshCw, Ruler, Search, Settings2,
 } from 'lucide-react'
 import {
@@ -14,11 +14,14 @@ import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import { fmtPrice, fmtPct, priceColorClass } from '@/lib/format'
+import { cn } from '@/lib/cn'
 import { boardTag } from '@/components/stock-table/primitives'
 import { PageHeader } from '@/components/PageHeader'
+import { DatePicker } from '@/components/DatePicker'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
-import { useQuoteStatus } from '@/lib/useSharedQueries'
+import { usePreferences, useQuoteStatus } from '@/lib/useSharedQueries'
+import { cnToday } from '@/lib/kline'
 
 /**
  * 异动监控 — 全时段异动中心, 按交易时间线分三个 tab:
@@ -77,11 +80,11 @@ const SIGNAL_META: Record<IntradaySignalKey, { label: string; cls: string }> = {
 export function AbnormalMoves() {
   const [tab, setTab] = useState<AbnormalTab>('intraday')
   // navList: 弹窗切股的候选列表, 打开详情时由来源 tab 一并给出
-  const [preview, setPreview] = useState<{ symbol: string; name: string; navList: NavItem[] } | null>(null)
+  const [preview, setPreview] = useState<{ symbol: string; name: string; navList: NavItem[]; entryDate?: string } | null>(null)
 
   // 打开详情: 带上来源 tab 的候选列表, 切股限定在当前所见标的内
-  const openStock = useCallback((symbol: string, name?: string, navList?: NavItem[]) => {
-    setPreview({ symbol, name: name ?? symbol, navList: navList ?? [] })
+  const openStock = useCallback((symbol: string, name?: string, navList?: NavItem[], entryDate?: string) => {
+    setPreview({ symbol, name: name ?? symbol, navList: navList ?? [], entryDate })
   }, [])
 
   const handleNavigate = useCallback((sym: string, name?: string) => {
@@ -150,6 +153,7 @@ export function AbnormalMoves() {
           symbol={preview.symbol}
           name={preview.name}
           navList={preview.navList}
+          chartMarkers={preview.entryDate ? [{ date: preview.entryDate, kind: 'neutral', above: true, label: '入选', color: '#F59E0B' }] : undefined}
           onNavigate={handleNavigate}
           onClose={() => setPreview(null)}
         />
@@ -165,18 +169,104 @@ export function AbnormalMoves() {
 /** 高开波动标注阈值: 历史样本中高开 ≥5% 子集当日开收波动显著放大 */
 const _BENCH_HIGH_OPEN_PCT = 5
 
-function AuctionView({ onOpenStock }: {
-  onOpenStock: (symbol: string, name?: string, navList?: NavItem[]) => void
+/** 日期字符串加减一天 */
+function shiftIsoDate(value: string, days: number): string {
+  const d = new Date(value + 'T00:00:00Z')
+  d.setUTCDate(d.getUTCDate() + days)
+  return d.toISOString().slice(0, 10)
+}
+
+export function AuctionView({ onOpenStock }: {
+  onOpenStock: (symbol: string, name?: string, navList?: NavItem[], entryDate?: string) => void
 }) {
+  const [date, setDate] = useState('')
+  const qc = useQueryClient()
+  const prefsQ = usePreferences()
+  const pushM = useMutation({
+    mutationFn: ({ enabled, hour, minute }: { enabled: boolean; hour: number; minute: number }) => api.updateAuctionPush(enabled, hour, minute),
+    onSuccess: () => qc.invalidateQueries({ queryKey: QK.preferences }),
+  })
+  const pushSched = prefsQ.data?.auction_push_schedule ?? { enabled: false, hour: 9, minute: 25 }
+  const [pushTime, setPushTime] = useState('09:25')
+  useEffect(() => { setPushTime(String(pushSched.hour).padStart(2, '0') + ':' + String(pushSched.minute).padStart(2, '0')) }, [pushSched.hour, pushSched.minute])
+  const savePush = (enabled: boolean, time: string) => { const [h, m] = time.split(':').map(Number); pushM.mutate({ enabled, hour: h || 0, minute: m || 0 }) }
+
   const q = useQuery({
-    queryKey: ['auction-benchmark', 'latest'],
-    queryFn: () => api.auctionBenchmark(),
+    queryKey: ['auction-benchmark', date || 'latest'],
+    queryFn: () => api.auctionBenchmark(date || undefined),
     staleTime: 5 * 60_000,
     retry: 1,
   })
 
+  const baseDate = date || q.data?.trade_date || cnToday()
+
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 overflow-y-auto">
+      <div className="flex flex-wrap items-center gap-2 rounded-card border border-border bg-surface px-3 py-2">
+        <span className="text-[11px] text-muted">历史日期</span>
+        <button
+          type="button"
+          data-testid="prev-day"
+          onClick={() => setDate(shiftIsoDate(baseDate, -1))}
+
+          title="前一天"
+          className="inline-flex h-6 w-6 items-center justify-center rounded-btn border border-border text-muted transition-colors hover:border-accent/40 hover:text-accent"
+        >
+          <ChevronLeft className="h-3.5 w-3.5" />
+        </button>
+        <DatePicker value={date} onChange={setDate} placeholder="最新交易日" align="left" />
+        <button
+          type="button"
+          data-testid="next-day"
+          onClick={() => setDate(shiftIsoDate(baseDate, 1))}
+
+          title="后一天"
+          className="inline-flex h-6 w-6 items-center justify-center rounded-btn border border-border text-muted transition-colors hover:border-accent/40 hover:text-accent"
+        >
+          <ChevronRight className="h-3.5 w-3.5" />
+        </button>
+        {date && (
+          <button
+            type="button"
+            data-testid="reset-date"
+            onClick={() => setDate('')}
+            className="rounded-btn border border-border px-2 py-0.5 text-[10px] text-accent transition-colors hover:border-accent/40"
+          >
+            返回最新
+          </button>
+        )}
+        <div className="ml-auto flex items-center gap-2 text-[11px] text-muted"
+          title="按配置时间自动推送当日名单; 渠道复用设置→推送通知里已配置的飞书/邮箱">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={pushSched.enabled}
+            aria-label="盘前推送开关"
+            onClick={() => savePush(!pushSched.enabled, pushTime)}
+            disabled={pushM.isPending}
+            className={cn(
+              'relative h-4 w-8 shrink-0 rounded-full transition-colors disabled:opacity-50',
+              pushSched.enabled ? 'bg-accent' : 'bg-border',
+            )}
+          >
+            <span className={cn(
+              'absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all',
+              pushSched.enabled ? 'left-[18px]' : 'left-0.5',
+            )} />
+          </button>
+          <span>盘前推送</span>
+          <input
+            type="time"
+            value={pushTime}
+            disabled={pushM.isPending}
+            aria-label="盘前推送时间"
+            onChange={e => { setPushTime(e.target.value); savePush(pushSched.enabled, e.target.value) }}
+            className="h-6 rounded-btn border border-border bg-base px-2 font-mono text-[11px] text-secondary outline-none transition-colors hover:border-accent/40 focus:border-accent/50 disabled:opacity-50"
+          />
+        </div>
+        {q.isFetching && <span className="text-[10px] text-muted">加载中…</span>}
+      </div>
+
       <BenchmarkCard q={q} onOpenStock={onOpenStock} />
 
       <ExtensionSlot name="abnormal.auction.extra" context={{ onOpenStock }} />
@@ -193,7 +283,7 @@ function AuctionView({ onOpenStock }: {
 
 function BenchmarkCard({ q, onOpenStock }: {
   q: UseQueryResult<AuctionBenchmarkPayload, Error>
-  onOpenStock: (symbol: string, name?: string, navList?: NavItem[]) => void
+  onOpenStock: (symbol: string, name?: string, navList?: NavItem[], entryDate?: string) => void
 }) {
   const d = q.data
   // 切股导航列表: 本期名单 (须在提前 return 之前 memo, 之后不能再放 hook)
@@ -307,7 +397,7 @@ function BenchmarkCard({ q, onOpenStock }: {
               <button
                 key={i.thscode}
                 type="button"
-                onClick={() => onOpenStock(i.thscode, i.name ?? undefined, navItems)}
+                onClick={() => onOpenStock(i.thscode, i.name ?? undefined, navItems, d.trade_date ?? undefined)}
                 className="flex w-full items-center gap-2 border-t border-border/30 px-4 py-2 text-left text-[11px] transition-colors hover:bg-accent/[0.05]"
                 title={`查看 ${i.name ?? i.thscode} 详情 · 竞价 ${gap ?? '—'}%`}
               >

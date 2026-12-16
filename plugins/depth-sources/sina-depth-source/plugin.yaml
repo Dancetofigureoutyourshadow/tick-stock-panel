@@ -1,0 +1,31 @@
+name: sina_depth
+version: 1.0.2
+plugin_api_version: 1
+display_name: 新浪五档盘口
+runtime: none
+entry: provider:Provider
+check: provider:availability
+datasets: [depth5]
+requires_app: '>=0.3.37,<0.6'
+requires_python: '>=3.11'
+platforms: [any]
+requires:
+  - 'httpx>=0.27'
+description: |
+  ## 新浪五档盘口
+  无需 API Key 的免费沪深五档买卖盘口（hq.sinajs.cn 公开行情接口，
+  请求必须携带 finance.sina.com.cn 的 Referer，客户端已内置）。
+  只接管五档能力，不影响实时快照、K 线等其他数据路由。
+
+  - 接口量单位为股，插件在边界换算为手（÷100），与面板五档契约一致。
+  - 科创板等不足一手委托保留精确小数手，不向下取整。
+  - 涨停/跌停时对手方全零盘口按原样保留，供封单判定使用。
+  - 内部按 60 只/批分片，请求间隔至少 0.2 秒。
+  - 时间戳来自新浪快照日期+时间（北京时间），解析失败时回退本机时间。
+  - 支持沪深京 A 股/ETF 代码（北交所字段布局与沪深一致，已实测）；无法解析的标的直接省略。
+usage_notes:
+  - '免费公开接口可能限流或调整；HTTP 429 立即报错，不重试、不跨源回退。'
+  - '请求失败由面板按批隔离，仅影响当批标的的封单/盘口刷新。'
+  - '停牌或无有效盘口的标的不会出现在结果中，面板按缺失处理。'
+  - '建议与腾讯五档二选一启用，避免同时轮询两个免费源。'
+install_hint: '免费接口，无需 Key；导入后在插件详情试拉，通过后勾选五档能力。'

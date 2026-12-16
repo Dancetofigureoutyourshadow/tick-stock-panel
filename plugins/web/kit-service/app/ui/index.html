@@ -1,0 +1,622 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>KiT 预测</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --elevated: #f0f2f5;
+    --border: #dfe3e8;
+    --fg: #1c2430;
+    --secondary: #5a6675;
+    --muted: #8a94a3;
+    --accent: #2f6fed;
+    --up: #d43a3a;
+    --down: #1f9d63;
+    --band: rgba(47, 111, 237, 0.14);
+    --band2: rgba(47, 111, 237, 0.26);
+    --radius: 12px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12161c;
+      --surface: #1a2029;
+      --elevated: #222a35;
+      --border: #2d3743;
+      --fg: #e6ebf2;
+      --secondary: #a5b0bf;
+      --muted: #738091;
+      --accent: #6f9bff;
+      --up: #ef6b6b;
+      --down: #48c78e;
+      --band: rgba(111, 155, 255, 0.16);
+      --band2: rgba(111, 155, 255, 0.3);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--surface);
+    position: sticky; top: 0; z-index: 5;
+  }
+  header h1 { margin: 0; font-size: 16px; font-weight: 650; }
+  header h1 small { color: var(--muted); font-weight: 400; margin-left: 8px; font-size: 12px; }
+  .pill {
+    padding: 3px 10px; border-radius: 999px; font-size: 12px;
+    border: 1px solid var(--border); color: var(--secondary); background: var(--elevated);
+    white-space: nowrap;
+  }
+  .pill.ok { color: var(--down); border-color: color-mix(in srgb, var(--down) 40%, var(--border)); }
+  .pill.warn { color: var(--up); border-color: color-mix(in srgb, var(--up) 40%, var(--border)); }
+  main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 60px; display: grid; gap: 16px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+  form { display: grid; grid-template-columns: minmax(220px, 1.6fr) repeat(2, minmax(130px, 0.7fr)) auto; gap: 12px; align-items: end; }
+  .field { display: grid; gap: 6px; position: relative; }
+  .field label { font-size: 12px; color: var(--secondary); }
+  input, select, textarea, button {
+    font: inherit; color: var(--fg); background: var(--elevated);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; min-width: 0;
+  }
+  input:focus, select:focus, textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent) 35%, transparent); outline-offset: 1px; }
+  button { background: var(--accent); border-color: var(--accent); color: #fff; cursor: pointer; font-weight: 600; padding: 8px 16px; }
+  button:disabled { opacity: .55; cursor: progress; }
+  button.ghost { background: transparent; color: var(--secondary); border-color: var(--border); font-weight: 500; }
+  details.advanced { grid-column: 1 / -1; color: var(--secondary); }
+  details.advanced summary { cursor: pointer; font-size: 12px; }
+  details.advanced .row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
+  details.advanced .field { width: 130px; }
+  .hint { color: var(--muted); font-size: 12px; }
+  #suggest {
+    position: absolute; top: 100%; left: 0; right: 0; z-index: 10; margin: 4px 0 0; padding: 4px;
+    list-style: none; background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.14); max-height: 260px; overflow: auto;
+  }
+  #suggest li { padding: 6px 8px; border-radius: 6px; cursor: pointer; display: flex; justify-content: space-between; gap: 10px; }
+  #suggest li:hover { background: var(--elevated); }
+  #suggest li.hint { cursor: default; color: var(--muted); font-size: 12px; line-height: 1.45; white-space: normal; word-break: break-word; }
+  #suggest li.hint:hover { background: transparent; }
+  #suggest span:last-child { color: var(--muted); font-size: 12px; }
+  .error {
+    margin-top: 12px; padding: 10px 12px; border-radius: 8px; font-size: 13px;
+    color: var(--up); background: color-mix(in srgb, var(--up) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--up) 30%, var(--border));
+    white-space: pre-wrap;
+  }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0; }
+  .metric { padding: 12px 14px; border-right: 1px solid var(--border); }
+  .metric:last-child { border-right: 0; }
+  .metric .k { font-size: 12px; color: var(--secondary); }
+  .metric .v { font-size: 20px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .metric .s { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .pos { color: var(--up); } .neg { color: var(--down); }
+  .chart-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .chart-head h2, .card h2, .card h3 { margin: 0; font-size: 14px; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--secondary); }
+  .legend i { display: inline-block; width: 18px; height: 2px; vertical-align: middle; margin-right: 4px; }
+  svg { display: block; width: 100%; height: auto; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  th:first-child, td:first-child { text-align: left; color: var(--secondary); }
+  dl { display: grid; grid-template-columns: 110px 1fr; gap: 6px 10px; margin: 0; font-size: 12px; }
+  dt { color: var(--muted); } dd { margin: 0; word-break: break-all; }
+  .warnings { display: grid; gap: 6px; font-size: 12px; color: var(--secondary); }
+  .warnings div { padding: 8px 10px; background: var(--elevated); border-radius: 8px; }
+  .batch { display: grid; gap: 10px; }
+  .batch textarea { min-height: 64px; resize: vertical; }
+  .job { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+  .job .bar { height: 6px; background: var(--elevated); border-radius: 999px; overflow: hidden; }
+  .job .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .job table td, .job table th { font-size: 12px; padding: 4px 6px; }
+  .hidden { display: none !important; }
+  a { color: var(--accent); }
+  @media (max-width: 820px) {
+    form { grid-template-columns: 1fr 1fr; }
+    form button { grid-column: 1 / -1; }
+    .grid2 { grid-template-columns: 1fr; }
+    .cards { grid-template-columns: 1fr 1fr; }
+    .metric:nth-child(2n) { border-right: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>KiT 预测 <small>扩散 Transformer · 独立推理服务</small></h1>
+  <span class="pill" id="status">初始化…</span>
+</header>
+
+<main>
+  <section class="card">
+    <form id="form" autocomplete="off">
+      <div class="field">
+        <label for="symbol">标的</label>
+        <input id="symbol" placeholder="代码或名称，如 000001.SZ / 平安" required />
+        <ul id="suggest" class="hidden"></ul>
+      </div>
+      <div class="field">
+        <label for="scale">尺度</label>
+        <select id="scale"></select>
+      </div>
+      <div class="field">
+        <label for="asof">锚点日期</label>
+        <input id="asof" type="date" />
+      </div>
+      <button id="run" type="submit">生成预测</button>
+      <details class="advanced">
+        <summary>高级参数</summary>
+        <div class="row">
+          <div class="field"><label for="paths">采样路径数</label><input id="paths" type="number" min="4" max="256" step="4" value="64" /></div>
+          <div class="field"><label for="steps">积分步数</label><input id="steps" type="number" min="4" max="128" step="4" value="32" /></div>
+          <div class="field"><label for="seed">随机种子</label><input id="seed" type="number" min="0" step="1" value="42" /></div>
+        </div>
+      </details>
+    </form>
+    <div class="hint" id="formHint">数据经面板 Open API 读取；预测仅供研究，不构成投资建议。</div>
+    <div id="error" class="error hidden"></div>
+  </section>
+
+  <section id="result" class="hidden" style="display:grid;gap:16px">
+    <div class="card" style="padding:0"><div class="cards" id="cards"></div></div>
+    <div class="card">
+      <div class="chart-head">
+        <h2>预测路径扇形图</h2>
+        <div class="legend">
+          <span><i style="background:var(--muted)"></i>历史收盘</span>
+          <span><i style="background:var(--accent);opacity:.35"></i>q05–q95</span>
+          <span><i style="background:var(--accent);opacity:.7"></i>q25–q75</span>
+          <span><i style="background:var(--accent);border-top:2px dashed var(--accent);height:0"></i>中位数</span>
+          <span><i style="background:var(--up)"></i>代表路径</span>
+        </div>
+      </div>
+      <svg id="chart" viewBox="0 0 960 360" role="img" aria-label="预测路径图"></svg>
+      <div class="hint" id="chartHint"></div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h3>终端分位数（持有到第 <span id="hLabel"></span> 根）</h3>
+        <table>
+          <thead><tr><th>分位</th><th>对数收益</th><th>累计涨跌</th></tr></thead>
+          <tbody id="quantiles"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>运行信息</h3>
+        <dl id="meta"></dl>
+      </div>
+    </div>
+    <div class="card warnings hidden" id="warnings"></div>
+  </section>
+
+  <section class="card batch">
+    <div class="chart-head">
+      <h2>批量预测</h2>
+      <span class="hint">顺序执行，可刷新页面后查看任务状态（重启服务会中断任务）</span>
+    </div>
+    <textarea id="batchSymbols" placeholder="每行或逗号分隔多个代码，例如：&#10;000001.SZ&#10;600519.SH"></textarea>
+    <div style="display:flex;gap:10px;align-items:center">
+      <button class="ghost" id="batchRun" type="button">提交批量任务</button>
+      <span class="hint" id="batchHint"></span>
+    </div>
+    <div id="jobs" style="display:grid;gap:10px"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { meta: null, result: null, poll: null };
+
+const fmtPct = (v, digits = 2) => (v == null || Number.isNaN(v)) ? '—' : (v * 100).toFixed(digits) + '%';
+const fmtNum = (v, digits = 2) => (v == null || Number.isNaN(v)) ? '—' : Number(v).toFixed(digits);
+const cls = (v) => v > 0 ? 'pos' : (v < 0 ? 'neg' : '');
+
+function showError(message) {
+  const box = $('error');
+  box.textContent = message || '';
+  box.classList.toggle('hidden', !message);
+}
+
+function detailText(body) {
+  if (!body || typeof body !== 'object') return '';
+  const d = body.detail ?? body.message ?? body.error;
+  if (typeof d === 'string') return d;
+  if (Array.isArray(d)) {
+    return d.map((item) => {
+      if (typeof item === 'string') return item;
+      if (item && typeof item === 'object') return item.msg || item.message || JSON.stringify(item);
+      return String(item);
+    }).join('；');
+  }
+  if (d && typeof d === 'object') return d.msg || d.message || JSON.stringify(d);
+  return '';
+}
+
+async function api(path, options) {
+  const resp = await fetch(path, options);
+  let body = null;
+  try { body = await resp.json(); } catch (_) { /* non-json */ }
+  if (!resp.ok) {
+    throw new Error(detailText(body) || ('HTTP ' + resp.status));
+  }
+  return body;
+}
+
+function beijingToday() {
+  return new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+}
+
+async function init() {
+  $('asof').value = beijingToday();
+  try {
+    const meta = await api('/api/meta');
+    state.meta = meta;
+    const select = $('scale');
+    for (const item of meta.scales) {
+      const opt = document.createElement('option');
+      opt.value = item.scale;
+      opt.textContent = item.scale + ' · 历史 ' + item.context_bars + ' / 未来 ' + item.forward_bars
+        + (item.required_days ? ' · 需 ' + item.required_days + ' 日' : '');
+      opt.disabled = !item.enabled;
+      select.appendChild(opt);
+    }
+    select.value = '1d';
+    $('paths').value = 64;
+    $('steps').value = 32;
+    renderMeta(meta);
+    renderStatus(meta.model);
+  } catch (err) {
+    $('status').textContent = '服务异常';
+    $('status').className = 'pill warn';
+    showError('初始化失败：' + err.message);
+  }
+  loadJobs();
+  setInterval(refreshHealth, 5000);
+}
+
+async function refreshHealth() {
+  try {
+    const h = await api('/healthz');
+    renderStatus(h);
+  } catch (_) { /* keep last status */ }
+}
+
+function renderStatus(model) {
+  const pill = $('status');
+  if (!model) { pill.textContent = '未知'; return; }
+  if (model.model_loaded) {
+    const device = (model.device || 'cpu').toUpperCase();
+    pill.textContent = '模型就绪 · ' + device;
+    pill.className = 'pill ok';
+  } else if (model.last_error) {
+    pill.textContent = '模型不可用';
+    pill.className = 'pill warn';
+    pill.title = model.last_error;
+  } else {
+    pill.textContent = '模型加载中…';
+    pill.className = 'pill';
+  }
+}
+
+function renderMeta(meta) {
+  const wb = meta.writeback || {};
+  const minute = meta.minute_source === 'panel'
+    ? '面板分钟接口'
+    : (meta.minute_source === 'sina' ? '新浪分钟接口' : '新浪优先、面板回退');
+  $('formHint').textContent = '日 K / 交易日历经面板（' + (meta.panel_base_url || '') + '），分钟 K 用'
+    + minute + (wb.enabled ? '；预测将写回扩展表 ' + wb.table : '') + '。仅供研究，不构成投资建议。';
+}
+
+const asText = (v) => (typeof v === 'string' ? v : (typeof v === 'number' ? String(v) : ''));
+
+function renderSuggest(entries) {
+  const list = $('suggest');
+  list.textContent = '';
+  for (const entry of entries) {
+    const li = document.createElement('li');
+    if (!entry.symbol) {
+      li.className = 'hint';
+      li.textContent = entry.text;
+    } else {
+      const left = document.createElement('span');
+      left.textContent = entry.symbol;
+      const right = document.createElement('span');
+      right.textContent = entry.name || '名称未同步';
+      li.append(left, right);
+      li.addEventListener('click', () => {
+        $('symbol').value = entry.symbol;
+        list.classList.add('hidden');
+      });
+    }
+    list.appendChild(li);
+  }
+  list.classList.remove('hidden');
+}
+
+let searchTimer = null;
+$('symbol').addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  const q = $('symbol').value.trim();
+  if (q.length < 1) { $('suggest').classList.add('hidden'); return; }
+  searchTimer = setTimeout(async () => {
+    try {
+      const data = await api('/api/search?q=' + encodeURIComponent(q));
+      const items = Array.isArray(data && data.items) ? data.items : [];
+      const rows = items
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => ({ symbol: asText(item.symbol), name: asText(item.name) }))
+        .filter((item) => item.symbol);
+      if (rows.length) renderSuggest(rows);
+      else renderSuggest([{ text: '无匹配标的；可直接输入完整代码，如 600901.SH' }]);
+    } catch (err) {
+      renderSuggest([{ text: '搜索不可用：' + err.message }]);
+    }
+  }, 250);
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.field')) $('suggest').classList.add('hidden');
+});
+
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const symbol = $('symbol').value.trim().toUpperCase();
+  if (!symbol) return;
+  $('run').disabled = true;
+  $('run').textContent = '推理中…';
+  showError('');
+  try {
+    const body = {
+      symbol,
+      scale: $('scale').value,
+      asof: $('asof').value || null,
+      n_paths: Number($('paths').value) || 64,
+      steps: Number($('steps').value) || 32,
+      seed: Number($('seed').value) || 0,
+    };
+    const result = await api('/api/predict', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    state.result = result;
+    renderResult(result);
+  } catch (err) {
+    showError(err.message);
+    $('result').classList.add('hidden');
+  } finally {
+    $('run').disabled = false;
+    $('run').textContent = '生成预测';
+  }
+});
+
+function metric(label, value, sub, tone) {
+  const div = document.createElement('div');
+  div.className = 'metric';
+  const k = document.createElement('div'); k.className = 'k'; k.textContent = label;
+  const v = document.createElement('div'); v.className = 'v ' + (tone || ''); v.textContent = value;
+  const s = document.createElement('div'); s.className = 's'; s.textContent = sub || '';
+  div.append(k, v, s);
+  return div;
+}
+
+function renderResult(r) {
+  $('result').classList.remove('hidden');
+  const cards = $('cards');
+  cards.textContent = '';
+  const tr = r.terminal_return;
+  const dd = r.max_drawdown;
+  cards.append(
+    metric('锚点', r.asof_bar.slice(0, 10), r.asof_bar.slice(11, 16) + ' · ' + r.scale),
+    metric('预测前收盘', fmtNum(r.prev_close), r.context_bars + ' 根上下文'),
+    metric('终端中位收益', fmtPct(tr.q50), '均值 ' + fmtPct(tr.mean), cls(tr.q50)),
+    metric('上涨概率', fmtPct(r.probability_up, 1), '基于 ' + r.n_paths + ' 条路径'),
+    metric('90% 区间', fmtPct(tr.q05) + ' ~ ' + fmtPct(tr.q95), '25/75: ' + fmtPct(tr.q25) + ' ~ ' + fmtPct(tr.q75)),
+    metric('最大回撤中位', fmtPct(dd.q50), 'q95 尾部 ' + fmtPct(dd.q95), cls(dd.q50)),
+    metric('已实现波动', fmtPct(r.realized_vol.mean), '逐路径对数收益标准差'),
+    metric('耗时', r.latency_ms + ' ms', r.cached ? '缓存命中' : '本次推理'),
+  );
+
+  $('hLabel').textContent = r.forward_bars;
+  const tbody = $('quantiles');
+  tbody.textContent = '';
+  for (const key of ['q05', 'q25', 'q50', 'q75', 'q95']) {
+    const row = document.createElement('tr');
+    const q = document.createElement('td'); q.textContent = key.toUpperCase();
+    const a = document.createElement('td'); a.textContent = fmtPct(tr[key], 3); a.className = cls(tr[key]);
+    const b = document.createElement('td'); b.textContent = fmtPct(Math.exp(tr[key]) - 1, 3); b.className = cls(tr[key]);
+    row.append(q, a, b);
+    tbody.appendChild(row);
+  }
+
+  const dl = $('meta');
+  dl.textContent = '';
+  const model = r.model || {};
+  const pairs = [
+    ['结果 ID', r.id],
+    ['设备', (model.device || '').toUpperCase()],
+    ['模型', (model.ckpt || '') + ' · ' + (model.kit_commit || '')],
+    ['路径 / 步数', r.n_paths + ' / ' + (model.steps ?? '')],
+    ['数据指纹', (r.data_fingerprint || '').slice(0, 16)],
+    ['上下文', r.context_start + ' → ' + r.asof_bar],
+  ];
+  for (const [k, v] of pairs) {
+    const dt = document.createElement('dt'); dt.textContent = k;
+    const ddv = document.createElement('dd'); ddv.textContent = String(v ?? '—');
+    dl.append(dt, ddv);
+  }
+  const dt = document.createElement('dt'); dt.textContent = '下载';
+  const ddv = document.createElement('dd');
+  const link = document.createElement('a');
+  link.href = '/api/predict/' + encodeURIComponent(r.id);
+  link.textContent = r.id + '.npz';
+  ddv.appendChild(link);
+  dl.append(dt, ddv);
+
+  const warnBox = $('warnings');
+  warnBox.textContent = '';
+  for (const w of r.warnings || []) {
+    const div = document.createElement('div'); div.textContent = w; warnBox.appendChild(div);
+  }
+  warnBox.classList.toggle('hidden', !(r.warnings || []).length);
+
+  drawChart(r);
+}
+
+function drawChart(r) {
+  const svg = $('chart');
+  svg.textContent = '';
+  const W = 960, H = 360, padL = 64, padR = 18, padT = 16, padB = 34;
+  const hist = r.context_tail || [];
+  const bands = r.close_bands || {};
+  const rep = (r.representative && r.representative.ohlcv) || [];
+  const nH = hist.length, nF = (bands.q50 || []).length;
+  if (!nH || !nF) { $('chartHint').textContent = '无可绘制的路径数据。'; return; }
+
+  const values = [];
+  hist.forEach(d => values.push(d.close));
+  for (const key of ['q05', 'q95']) (bands[key] || []).forEach(v => values.push(v));
+  rep.forEach(d => values.push(d.close));
+  let min = Math.min(...values), max = Math.max(...values);
+  const span = (max - min) || Math.max(max * 0.02, 1e-6);
+  min -= span * 0.08; max += span * 0.08;
+
+  const x = (i) => padL + (i / Math.max(nH + nF - 1, 1)) * (W - padL - padR);
+  const y = (v) => padT + (1 - (v - min) / (max - min)) * (H - padT - padB);
+
+  const ns = 'http://www.w3.org/2000/svg';
+  const el = (name, attrs, parent = svg) => {
+    const node = document.createElementNS(ns, name);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    parent.appendChild(node);
+    return node;
+  };
+
+  // grid + y labels
+  for (let i = 0; i <= 4; i++) {
+    const v = min + (max - min) * i / 4;
+    const yy = y(v);
+    el('line', { x1: padL, x2: W - padR, y1: yy, y2: yy, stroke: 'currentColor', 'stroke-opacity': 0.08 });
+    const t = el('text', { x: padL - 8, y: yy + 4, 'text-anchor': 'end', 'font-size': 11, fill: 'currentColor', 'fill-opacity': .55 });
+    t.textContent = v.toFixed(2);
+  }
+
+  const bandPath = (lo, hi) => {
+    const a = lo.map((v, i) => (i ? 'L' : 'M') + x(nH + i) + ',' + y(v)).join(' ');
+    const b = hi.map((v, i) => 'L' + x(nH + hi.length - 1 - i) + ',' + y(hi[hi.length - 1 - i])).join(' ');
+    return a + ' ' + b + ' Z';
+  };
+  if (bands.q05 && bands.q95) el('path', { d: bandPath(bands.q05, bands.q95), fill: 'var(--band)', stroke: 'none' });
+  if (bands.q25 && bands.q75) el('path', { d: bandPath(bands.q25, bands.q75), fill: 'var(--band2)', stroke: 'none' });
+
+  const poly = (pts, attrs) => {
+    const d = pts.map(([xx, yy], i) => (i ? 'L' : 'M') + xx + ',' + yy).join(' ');
+    return el('path', { d, fill: 'none', ...attrs });
+  };
+  poly(hist.map((d, i) => [x(i), y(d.close)]), { stroke: 'var(--muted)', 'stroke-width': 1.4 });
+  if (bands.q50) poly(bands.q50.map((v, i) => [x(nH + i), y(v)]), { stroke: 'var(--accent)', 'stroke-width': 1.2, 'stroke-dasharray': '5 4' });
+  if (rep.length) poly(rep.map((d, i) => [x(nH + i), y(d.close)]), { stroke: 'var(--up)', 'stroke-width': 1.6 });
+
+  // anchor divider
+  el('line', { x1: x(nH - 1), x2: x(nH - 1), y1: padT, y2: H - padB, stroke: 'currentColor', 'stroke-opacity': .35, 'stroke-dasharray': '3 3' });
+  const at = el('text', { x: x(nH - 1) + 6, y: padT + 12, 'font-size': 11, fill: 'currentColor', 'fill-opacity': .6 });
+  at.textContent = '锚点';
+
+  const label = (idx, text, anchor = 'middle') => {
+    const t = el('text', { x: x(idx), y: H - 12, 'text-anchor': anchor, 'font-size': 11, fill: 'currentColor', 'fill-opacity': .55 });
+    t.textContent = text;
+  };
+  label(0, hist[0].datetime.slice(0, 10), 'start');
+  if (nH > 1) label(nH - 1, hist[nH - 1].datetime.slice(0, 10));
+  label(nH + nF - 1, (r.future_timestamps[nF - 1] || '').slice(0, 10), 'end');
+  $('chartHint').textContent = '横轴：最近 ' + nH + ' 根历史 + 预测 ' + nF + ' 根；阴影为 ' + r.n_paths + ' 条采样路径的分位区间。';
+}
+
+$('batchRun').addEventListener('click', async () => {
+  const raw = $('batchSymbols').value.trim();
+  const symbols = raw.split(/[\s,，;；]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+  if (!symbols.length) { $('batchHint').textContent = '请先填写代码'; return; }
+  $('batchRun').disabled = true;
+  try {
+    const job = await api('/api/jobs/batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        symbols,
+        scale: $('scale').value,
+        asof: $('asof').value || null,
+        n_paths: Number($('paths').value) || 64,
+        steps: Number($('steps').value) || 32,
+        seed: Number($('seed').value) || 0,
+      }),
+    });
+    $('batchHint').textContent = '已提交 ' + job.total + ' 个标的';
+    await loadJobs();
+  } catch (err) {
+    $('batchHint').textContent = '提交失败：' + err.message;
+  } finally {
+    $('batchRun').disabled = false;
+  }
+});
+
+async function loadJobs() {
+  try {
+    const jobs = await api('/api/jobs');
+    const box = $('jobs');
+    box.textContent = '';
+    if (!jobs.length) {
+      const empty = document.createElement('div'); empty.className = 'hint'; empty.textContent = '暂无任务'; box.appendChild(empty);
+      return;
+    }
+    for (const job of jobs.slice(0, 5)) {
+      const div = document.createElement('div'); div.className = 'job';
+      const head = document.createElement('div');
+      head.textContent = job.id + ' · ' + job.status + ' · ' + job.done + '/' + job.total
+        + ' · ' + ((job.params && job.params.scale) || '');
+      const bar = document.createElement('div'); bar.className = 'bar';
+      const fill = document.createElement('i');
+      fill.style.width = (job.total ? Math.round(job.done / job.total * 100) : 0) + '%';
+      bar.appendChild(fill);
+      div.append(head, bar);
+      if (job.results && job.results.length) {
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        const hr = document.createElement('tr');
+        for (const h of ['标的', '状态', '中位收益', '上涨概率']) {
+          const th = document.createElement('th'); th.textContent = h; hr.appendChild(th);
+        }
+        thead.appendChild(hr); table.appendChild(thead);
+        const tb = document.createElement('tbody');
+        for (const row of job.results) {
+          const tr = document.createElement('tr');
+          const c1 = document.createElement('td'); c1.textContent = row.symbol || '';
+          const c2 = document.createElement('td'); c2.textContent = row.ok ? '成功' : '失败';
+          const c3 = document.createElement('td'); c3.textContent = row.ok ? fmtPct(row.terminal_return_q50) : '—';
+          const c4 = document.createElement('td'); c4.textContent = row.ok ? fmtPct(row.probability_up, 1) : (row.error || '').slice(0, 24);
+          tr.append(c1, c2, c3, c4); tb.appendChild(tr);
+        }
+        table.appendChild(tb); div.appendChild(table);
+      }
+      if (job.error) {
+        const err = document.createElement('div'); err.className = 'hint'; err.textContent = job.error; div.appendChild(err);
+      }
+      box.appendChild(div);
+    }
+    const running = jobs.some(j => j.status === 'queued' || j.status === 'running');
+    if (running && !state.poll) {
+      state.poll = setInterval(loadJobs, 2500);
+    } else if (!running && state.poll) {
+      clearInterval(state.poll); state.poll = null;
+    }
+  } catch (_) { /* silent */ }
+}
+
+init();
+</script>
+</body>
+</html>

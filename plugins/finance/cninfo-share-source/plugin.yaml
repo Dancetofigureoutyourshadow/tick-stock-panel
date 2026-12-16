@@ -1,0 +1,24 @@
+name: cninfo_shares
+version: 1.0.2
+plugin_api_version: 1
+display_name: 巨潮股本 · 扶摇财报
+author: 本地数据源扩展
+runtime: none
+entry: provider:Provider
+check: provider:availability
+requires_app: '>=0.3.24'
+requires_python: '>=3.11'
+requires: [polars]
+platforms: [any]
+datasets: [financial]
+homepage: https://webapi.cninfo.com.cn/
+homepage_label: 巨潮数据服务
+description: |
+  股本变动历史使用巨潮公开接口，财务指标、利润表、资产负债表、现金流量表继续明确委托扶摇。
+  股本无需账号或 Token，其他财务表仍需已有扶摇配置。失败不会切换其他来源。
+usage_notes:
+  - 总股本为公司总量，流通股本为流通 A 股，单位均为股。
+  - 同一来源串行请求，间隔至少一秒；全市场首轮需要较长时间。
+  - 保留 2020 年以来事件及此前可靠期初基准，不把未来记录回填至过去。
+  - 历史回填属于重建数据，不能保证原始公告当时的每次版本均被保留。
+install_hint: 需要支持股本事件契约的主程序、系统 openssl 及已配置的扶摇财务源。

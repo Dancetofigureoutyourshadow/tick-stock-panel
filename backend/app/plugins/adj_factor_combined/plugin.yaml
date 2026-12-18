@@ -1,0 +1,10 @@
+name: adj_factor_combined
+display_name: "扶摇 + 通达信 ETF 权息"
+runtime: none
+entry: app.plugins.adj_factor_combined.provider:Provider
+check: app.plugins.adj_factor_combined.provider:availability
+datasets: [adj_factor]
+description: |
+  二合一除权因子数据源：股票走扶摇，ETF 走通达信 ETF 权息。
+  扶摇 API Key 与 ELTDX 行情库任一不可用时，本插件不可用。
+install_hint: "请先在 fuyao 插件卡片配置 API Key，并安装与 ELTDX 分钟源相同的 eltdx 依赖，然后重新加载数据源。"

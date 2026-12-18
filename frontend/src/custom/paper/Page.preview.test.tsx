@@ -10,7 +10,11 @@ const holding = { symbol: SYMBOL, qty: 100, available_qty: 100, avg_cost: 100, l
 const order = { id: 'o1', symbol: SYMBOL, side: 'buy', qty: 100, order_type: 'market', status: 'filled', fill_price: 100, postponed: 0, reason: null }
 const fill = { seq: 1, date: '2024-01-01', symbol: SYMBOL, side: 'buy', qty: 100, price: 100, fee: 5, kind: 'fill', order_id: 'o1' }
 const otherFill = { seq: 2, date: '2024-02-02', symbol: '000001.SZ', side: 'sell', qty: 10, price: 12, fee: 2, kind: 'fill', order_id: 'o2' }
-const round = { symbol: SYMBOL, qty: 100, open_date: '2024-01-01', close_date: '2024-01-10', holding_days: 9, pnl: 1000, pnl_pct: 10 }
+const round = {
+  symbol: SYMBOL, qty: 100, open_date: '2024-01-01', close_date: '2024-01-10',
+  buy_price: 100, sell_price: 110, open_order_id: 'o1', close_order_id: 'o3',
+  holding_days: 9, pnl: 1000, pnl_pct: 10,
+}
 
 vi.mock('@/lib/api', () => ({ api: {
   paperOverview: vi.fn(async () => ({ initialized: true, status: 'active', holdings: [holding], cash: 100000, total: 111000, market_value: 11000, total_pnl: 1000, initial_cash: 100000 })),
@@ -78,7 +82,8 @@ it('点击持仓/订单/成交台账/回合明细的代码或名称均打开股�
   expect(preview()!.textContent).toContain(SYMBOL)
   expect(preview()!.textContent).toContain('贵州茅台')
   expect(JSON.parse(preview()!.getAttribute('data-markers') ?? '[]')).toEqual([
-    { date: '2024-01-01', kind: 'buy', label: '买 100' },
+    { date: '2024-01-01', kind: 'buy', label: '买 100股 @100.000', trade: { chartPrice: 100 } },
+    { date: '2024-01-10', kind: 'sell', label: '卖 100股 @110.000', trade: { chartPrice: 110 } },
   ])
   expect(JSON.parse(preview()!.getAttribute('data-lines') ?? '[]')).toEqual([
     { value: 100, color: '#F59E0B' },

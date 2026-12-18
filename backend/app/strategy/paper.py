@@ -1253,27 +1253,43 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
             lots.setdefault(symbol, []).append({
                 "date": f["date"], "qty": int(f["qty"]),
                 "cost": float(f["price"]) * int(f["qty"]) + float(f.get("fee", 0)),
+                "price": float(f["price"]), "fee": float(f.get("fee", 0)),
+                "order_id": f.get("order_id"), "ts": f.get("ts"),
             })
             continue
         remain = int(f["qty"])
-        proceeds_unit = float(f["price"]) - float(f.get("fee", 0)) / max(int(f["qty"]), 1)
+        sell_qty = max(int(f["qty"]), 1)
+        sell_price = float(f["price"])
+        sell_fee = float(f.get("fee", 0))
+        proceeds_unit = sell_price - sell_fee / sell_qty
         pool = lots.get(symbol, [])
         while remain > 0 and pool:
             lot = pool[0]
             take = min(lot["qty"], remain)
             cost_part = lot["cost"] * take / lot["qty"]
+            buy_fee_part = lot["fee"] * take / lot["qty"]
+            sell_fee_part = sell_fee * take / sell_qty
             pnl = proceeds_unit * take - cost_part
             rounds.append({
                 "symbol": symbol,
                 "open_date": lot["date"],
                 "close_date": f["date"],
                 "qty": take,
+                "buy_price": lot["price"],
+                "sell_price": sell_price,
+                "buy_fee": round(buy_fee_part, 2),
+                "sell_fee": round(sell_fee_part, 2),
+                "open_order_id": lot["order_id"],
+                "close_order_id": f.get("order_id"),
+                "open_ts": lot["ts"],
+                "close_ts": f.get("ts"),
                 "pnl": round(pnl, 2),
                 "pnl_pct": round(pnl / cost_part * 100, 2) if cost_part else 0.0,
                 "holding_days": _days_between(lot["date"], f["date"]),
             })
             lot["qty"] -= take
             lot["cost"] -= cost_part
+            lot["fee"] -= buy_fee_part
             if lot["qty"] <= 0:
                 pool.pop(0)
             remain -= take

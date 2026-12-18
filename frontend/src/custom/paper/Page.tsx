@@ -47,15 +47,42 @@ const STATUS_LABEL: Record<string, string> = {
   expired: '已过期',
 }
 
-function fmtClock(ts: string): string {
-  if (!ts) return ''
-  const match = ts.match(/T(\d{2}:\d{2})/)
-  return match?.[1] ?? ''
-}
-
 function fmtMoney(v: number | null | undefined, digits = 2) {
   if (v == null || Number.isNaN(Number(v))) return '--'
   return Number(v).toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+
+/** Chart markers use FIFO round allocations for closed quantity and label any remaining fill explicitly. */
+function paperRoundChartMarkers(rounds: PaperRound[], symbol: string, fills: PaperFill[]): ChartMarker[] {
+  const grouped = new Map<string, { date: string; kind: 'buy' | 'sell'; price: number; qty: number; unmatched: boolean }>()
+  const matchedQtyByOrder = new Map<string, number>()
+  const add = (date: string, kind: 'buy' | 'sell', price: number, qty: number, unmatched: boolean) => {
+    if (!date || !Number.isFinite(price) || price <= 0 || qty <= 0) return
+    const key = `${date}|${kind}|${price}|${unmatched}`
+    const current = grouped.get(key)
+    if (current) current.qty += qty
+    else grouped.set(key, { date, kind, price, qty, unmatched })
+  }
+  for (const round of rounds) {
+    if (round.symbol !== symbol) continue
+    if (round.open_order_id) matchedQtyByOrder.set(round.open_order_id, (matchedQtyByOrder.get(round.open_order_id) ?? 0) + round.qty)
+    if (round.close_order_id) matchedQtyByOrder.set(round.close_order_id, (matchedQtyByOrder.get(round.close_order_id) ?? 0) + round.qty)
+    if (round.buy_price != null) add(round.open_date, 'buy', round.buy_price, round.qty, false)
+    if (round.sell_price != null) add(round.close_date, 'sell', round.sell_price, round.qty, false)
+  }
+  for (const fill of fills) {
+    if (fill.symbol !== symbol || fill.kind === 'corp_action' || fill.side === 'corp_action' || fill.price == null) continue
+    const side = fill.side as 'buy' | 'sell'
+    const matched = fill.order_id ? matchedQtyByOrder.get(fill.order_id) ?? 0 : 0
+    const unmatched = Math.max(0, (fill.qty ?? 0) - matched)
+    add(fill.date, side, fill.price, unmatched, true)
+  }
+  return [...grouped.values()].map(({ date, kind, price, qty, unmatched }) => ({
+    date,
+    kind,
+    label: `${kind === 'buy' ? '买' : '卖'} ${qty}股 @${fmtMoney(price, 3)}${unmatched ? (kind === 'buy' ? ' 未平仓' : ' 未配对') : ''}`,
+    trade: { chartPrice: price },
+  })).sort((a, b) => a.date.localeCompare(b.date) || a.kind.localeCompare(b.kind))
 }
 
 /** 账户 id: 字母数字开头短横线/下划线, 与后端校验一致 */
@@ -175,7 +202,7 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
 }) {
   const qc = useQueryClient()
   const [date, setDate] = useState(() => cnToday())
-  const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
+  const [previewSelection, setPreviewSelection] = useState<{ account: string; symbol: string; orderId: string | null } | null>(null)
   const q = useQuery({
     queryKey: QK.paperFillsByDate(date),
     queryFn: () => api.paperFillsByDate(date),
@@ -185,7 +212,17 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
   const groups: PaperFillsByDateGroup[] = data?.groups ?? []
   const total = groups.reduce((sum, group) => sum + group.fills.length, 0)
   const fills = groups.flatMap(group => group.fills)
-  const selectedFill = fills.find(fill => fill.symbol === previewSymbol) ?? null
+  const previewSymbol = previewSelection?.symbol ?? null
+  const previewFills = groups.find(group => group.account === previewSelection?.account)?.fills ?? []
+  const previewRoundsQ = useQuery({
+    queryKey: QK.paperRounds(previewSelection?.account ?? ''),
+    queryFn: () => api.paperRounds(previewSelection!.account),
+    enabled: Boolean(previewSelection?.account),
+  })
+  const previewRounds = previewRoundsQ.data?.rounds ?? []
+  const selectedFill = previewFills.find(fill => fill.order_id === previewSelection?.orderId)
+    ?? previewFills.find(fill => fill.symbol === previewSymbol)
+    ?? null
   const nameSymbols = Array.from(new Set(fills.map(fill => fill.symbol).filter(Boolean)))
   const namesQ = useQuery({
     queryKey: QK.instrumentNames(nameSymbols),
@@ -196,57 +233,39 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
   const symbolNames = namesQ.data?.names ?? {}
   const previewAnnotations = useMemo(() => {
     if (!previewSymbol) return { markers: [] as ChartMarker[], priceLines: [] as ChartPriceLine[] }
-    if (selectedFill && selectedFill.kind !== 'corp_action' && selectedFill.side !== 'corp_action') {
-      const sameDayFills = fills.filter(fill =>
-        fill.symbol === previewSymbol
-        && fill.date === selectedFill.date
-        && fill.kind !== 'corp_action'
-        && fill.side !== 'corp_action')
-      const markers: ChartMarker[] = sameDayFills.map(fill => ({
-        date: fill.date,
-        kind: fill.side === 'sell' ? 'sell' : 'buy',
-        label: `${fill.side === 'sell' ? '卖' : '买'} ${fmtMoney(fill.price ?? 0, 3)} ${fmtClock(fill.ts)}`,
-      }))
-      const entryPrice = sameDayFills.find(fill => fill.side === 'buy' && fill.price != null)?.price
-      const exitPrice = sameDayFills.find(fill => fill.side === 'sell' && fill.price != null)?.price
-      const priceLines: ChartPriceLine[] = []
-      if (entryPrice != null) priceLines.push({
-        value: entryPrice,
-        label: `买入 ${fmtMoney(entryPrice, 3)}`,
-        color: '#12B76A',
-        start: selectedFill.date,
-        end: selectedFill.date,
-      })
-      if (exitPrice != null) priceLines.push({
-        value: exitPrice,
-        label: `卖出 ${fmtMoney(exitPrice, 3)}`,
+    const markers = paperRoundChartMarkers(previewRounds, previewSymbol, previewFills)
+    const pairedRounds = selectedFill?.order_id
+      ? previewRounds.filter(round => round.symbol === previewSymbol && (
+          selectedFill.side === 'buy' ? round.open_order_id : round.close_order_id
+        ) === selectedFill.order_id)
+      : []
+    const priceLines: ChartPriceLine[] = pairedRounds.flatMap(round => [
+      ...(round.buy_price == null ? [] : [{
+        value: round.buy_price,
+        label: `回合买入 ${fmtMoney(round.buy_price, 3)} ×${round.qty}`,
+        color: '#12B76E',
+        start: round.open_date,
+        end: round.close_date,
+      }]),
+      ...(round.sell_price == null ? [] : [{
+        value: round.sell_price,
+        label: `回合卖出 ${fmtMoney(round.sell_price, 3)} ×${round.qty}`,
         color: '#F04438',
+        start: round.open_date,
+        end: round.close_date,
+      }]),
+    ])
+    if (!priceLines.length && selectedFill?.price != null && selectedFill.date) {
+      priceLines.push({
+        value: selectedFill.price,
+        label: `${selectedFill.side === 'sell' ? '卖出' : '买入'} ${fmtMoney(selectedFill.price, 3)}${selectedFill.side === 'buy' ? ' · 尚未平仓' : ' · 未匹配回合'}`,
+        color: selectedFill.side === 'sell' ? '#F04438' : '#12B76E',
         start: selectedFill.date,
         end: selectedFill.date,
       })
-      return { markers, priceLines }
     }
-    const symbolFills = fills.filter(fill =>
-      fill.symbol === previewSymbol && fill.kind !== 'corp_action' && fill.side !== 'corp_action' && fill.date)
-    const markers: ChartMarker[] = symbolFills.map(fill => ({
-      date: fill.date,
-      kind: fill.side === 'sell' ? 'sell' : 'buy',
-      label: (fill.side === 'sell' ? '卖 ' : '买 ') + fmtMoney(fill.price ?? 0, 3),
-    }))
-    const prices = symbolFills
-      .filter(fill => fill.side === 'buy' && fill.price != null && fill.price > 0)
-      .map(fill => fill.price as number)
-    return {
-      markers,
-      priceLines: prices.length
-        ? [{
-            value: prices.reduce((sum, price) => sum + price, 0) / prices.length,
-            label: '当日买入均价',
-            color: '#F59E0B',
-          }]
-        : [],
-    }
-  }, [fills, previewSymbol, selectedFill])
+    return { markers, priceLines }
+  }, [previewFills, previewRounds, previewSymbol, selectedFill])
 
   return (
     <Modal onClose={onClose} labelledBy="paper-fills-by-date-title" panelClassName="w-[94vw] max-w-4xl bg-surface border border-border rounded-card shadow-xl">
@@ -306,7 +325,7 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
                   {group.fills.map((fill, index) => (
                     <button
                       key={`${fill.order_id ?? 'corp'}-${fill.symbol}-${index}`}
-                      onClick={() => setPreviewSymbol(fill.symbol)}
+                      onClick={() => setPreviewSelection({ account: group.account, symbol: fill.symbol, orderId: fill.order_id })}
                       title={`查看 ${fill.symbol} 分时与成交价格线`}
                       className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 text-left text-xs transition-colors hover:bg-elevated/40"
                     >
@@ -346,7 +365,7 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
         strategyDate={date}
         chartMarkers={previewAnnotations.markers}
         extraPriceLines={previewAnnotations.priceLines}
-        onClose={() => setPreviewSymbol(null)}
+        onClose={() => setPreviewSelection(null)}
       />
     </Modal>
   )
@@ -2379,24 +2398,18 @@ export function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: str
     onSuccess: invalidateAll,
   })
 
-  // 模拟盘个股详情图: 当前账户该标的全部历史成交作买卖点, 有持仓时用均价画水平线
+  // 模拟盘个股详情图: 已平仓成交按 FIFO 回合明细标记实际买卖价, 未平仓数量单独提示
   const previewAnnotations = useMemo(() => {
     if (!previewSymbol) return { markers: [] as ChartMarker[], priceLines: [] as ChartPriceLine[] }
     const fills: PaperFill[] = tradesQ.data?.fills ?? []
     const holds: PaperHolding[] = overviewQ.data?.holdings ?? []
-    const markers: ChartMarker[] = fills
-      .filter(f => f.symbol === previewSymbol && f.kind !== 'corp_action' && f.side !== 'corp_action' && !!f.date)
-      .map(f => ({
-        date: f.date,
-        kind: f.side === 'buy' ? 'buy' : 'sell',
-        label: (f.side === 'buy' ? '买 ' : '卖 ') + String(f.price ?? ''),
-      }))
+    const markers = paperRoundChartMarkers(rounds, previewSymbol, fills)
     const holding = holds.find(h => h.symbol === previewSymbol)
     const priceLines: ChartPriceLine[] = holding && holding.avg_cost > 0
       ? [{ value: holding.avg_cost, color: '#F59E0B' }]
       : []
     return { markers, priceLines }
-  }, [previewSymbol, tradesQ.data, overviewQ.data])
+  }, [previewSymbol, tradesQ.data, overviewQ.data, rounds])
 
   if (overviewQ.isLoading) {
     return <div className="py-8 text-center text-xs text-muted">加载中…</div>
@@ -2661,7 +2674,14 @@ export function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: str
               ) : tab === 'trades' ? (
                 <div className="mt-2 space-y-1">
                   {trades.length === 0 && <div className="py-6 text-center text-xs text-muted">暂无成交</div>}
-                  {trades.map((f: PaperFill) => (
+                  {trades.map((f: PaperFill) => {
+                    const matchedRounds = f.order_id && f.kind !== 'corp_action'
+                      ? rounds.filter(rt => (f.side === 'buy' ? rt.open_order_id : rt.close_order_id) === f.order_id)
+                      : []
+                    const matchedQty = matchedRounds.reduce((sum, rt) => sum + rt.qty, 0)
+                    const unmatchedQty = Math.max(0, (f.qty ?? 0) - matchedQty)
+                    const realizedPnl = matchedRounds.reduce((sum, rt) => sum + rt.pnl, 0)
+                    return (
                     <div key={`${f.seq}-${f.order_id ?? 'corp'}`} className="flex items-center gap-2 rounded-btn px-2 py-1.5 font-mono text-xs hover:bg-elevated/50">
                       <span className="w-14 shrink-0 text-muted">{f.date}</span>
                       {f.kind === 'corp_action' ? (
@@ -2685,10 +2705,15 @@ export function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: str
                           <span className="w-16 shrink-0 text-right">{f.qty}</span>
                           <span className="w-20 shrink-0 text-right">@ {fmtMoney(f.price, 3)}</span>
                           <span className="w-16 shrink-0 text-right text-muted">费 {fmtMoney(f.fee)}</span>
+                          <span className="min-w-0 flex-1 truncate text-right text-[10px] text-muted" title="按回合明细中的 FIFO 记录匹配">
+                            {matchedQty > 0 ? `回合匹配 ${matchedQty} 股 · ${matchedRounds.length} 笔${f.side === 'sell' ? ` · 已实现 ${realizedPnl >= 0 ? '+' : ''}${fmtMoney(realizedPnl)}` : ''}` : '尚未进入完整回合'}
+                            {unmatchedQty > 0 && ` · ${f.side === 'buy' ? '未平仓' : '未匹配'} ${unmatchedQty} 股`}
+                          </span>
                         </>
                       )}
                     </div>
-                  ))}
+                    )
+                  })}
                 </div>
               ) : (
                 <div className="mt-2">
@@ -2722,8 +2747,14 @@ export function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: str
                               </button>
                             </td>
                             <td className="py-1.5 text-right">{rt.qty}</td>
-                            <td className="py-1.5 text-right text-muted">{rt.open_date}</td>
-                            <td className="py-1.5 text-right text-muted">{rt.close_date}</td>
+                            <td className="py-1.5 text-right text-muted">
+                              <div>{rt.open_date}</div>
+                              {rt.buy_price != null && <div className="text-[10px] text-secondary">买入 @{fmtMoney(rt.buy_price, 3)} · 费 {fmtMoney(rt.buy_fee)}</div>}
+                            </td>
+                            <td className="py-1.5 text-right text-muted">
+                              <div>{rt.close_date}</div>
+                              {rt.sell_price != null && <div className="text-[10px] text-secondary">卖出 @{fmtMoney(rt.sell_price, 3)} · 费 {fmtMoney(rt.sell_fee)}</div>}
+                            </td>
                             <td className="py-1.5 text-right text-secondary">{rt.holding_days}天</td>
                             <td className={cn('py-1.5 text-right', priceColorClass(rt.pnl))}>
                               {(rt.pnl >= 0 ? '+' : '') + fmtMoney(rt.pnl, 0)}

@@ -1337,6 +1337,14 @@ export interface PaperRound {
   open_date: string
   close_date: string
   qty: number
+  buy_price?: number
+  sell_price?: number
+  buy_fee?: number
+  sell_fee?: number
+  open_order_id?: string | null
+  close_order_id?: string | null
+  open_ts?: string | null
+  close_ts?: string | null
   pnl: number
   pnl_pct: number
   holding_days: number

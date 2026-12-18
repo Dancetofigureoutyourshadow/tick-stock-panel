@@ -98,6 +98,10 @@ async def _submit_job(repo, quote_service, make_run) -> dict:
             # 已被 reap/手动取消终止: job 状态已由 terminate() 写为 failed,
             # 拉取线程在分块回调处自行退出, 这里无需(也无法)再写状态。
             logger.warning("pipeline job %s cancelled", job_id)
+        except daily_pipeline.PipelineStageError as e:
+            logger.exception("pipeline job failed")
+            job_store.fail(job_id, str(e), result=e.result)
+            invalidate_storage_cache()
         except Exception as e:  # noqa: BLE001
             logger.exception("pipeline job failed")
             job_store.fail(job_id, str(e))

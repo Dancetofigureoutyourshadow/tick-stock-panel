@@ -212,3 +212,17 @@ def test_custom_etf_stock_only_falls_back_to_tickflow(harness):
 
     assert rows == 0
     assert len(harness.tickflow_calls) >= 1
+
+
+def test_etf_dimension_excludes_subscription_codes_but_keeps_unknown_listings(monkeypatch):
+    rows = [
+        {"symbol": "561860.SH", "name": "银行ETF大成", "ext": {"listing_date": "2026-12-03"}},
+        {"symbol": "561863.SH", "name": "银行大成", "ext": {"listing_date": "1970-01-01"}},
+        {"symbol": "561484.SH", "name": "认购款", "ext": {}},
+        {"symbol": "158002.SZ", "name": "家电TH", "ext": {}},
+        {"symbol": "513013.SH", "name": "ETF", "ext": {"listing_date": "2026-12-17"}},
+    ]
+    client = SimpleNamespace(exchanges=SimpleNamespace(get_instruments=lambda *_a, **_kw: rows))
+    monkeypatch.setattr(index_sync, "get_client", lambda: client)
+    result = index_sync._fetch_instruments_by_type("etf", "etf")
+    assert result["symbol"].to_list() == ["158002.SZ", "513013.SH", "561860.SH"]

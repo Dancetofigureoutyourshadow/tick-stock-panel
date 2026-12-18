@@ -70,6 +70,15 @@ def _log_cap_unavailable(cap_id: str, action: str) -> None:
         label = cap_id
     logger.info("%s 跳过: %s 不可用", action, label)
 
+
+def _tickflow_has_capability(cap: Cap) -> bool:
+    """Check TickFlow's cached capability separately from custom-source grants."""
+    from app.tickflow import policy
+
+    tickflow_capset = policy.cached_tickflow_capabilities()
+    return tickflow_capset is not None and tickflow_capset.has(cap)
+
+
 def _atomic_write_parquet(df: pl.DataFrame, out, *, metadata: dict[str, str] | None = None) -> None:
     """先写临时文件再原子替换, 避免进程中断留下损坏的 parquet。
 
@@ -707,7 +716,7 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     if not symbols:
         return 0, []
 
-    provider_name = preferences.get_adj_factor_provider()
+    provider_name = preferences.get_etf_adj_factor_provider() if asset_type == "etf" else preferences.get_adj_factor_provider()
     if provider_name != "tickflow":
         from app.data_providers import custom as custom_sources
         if custom_sources.provider_has_dataset(provider_name, "adj_factor"):
@@ -720,9 +729,20 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
                 on_chunk_done=on_chunk_done,
             )
             if new_data.is_empty():
+                if asset_type in getattr(provider, "confirmed_empty_assets", ()):
+                    if metadata is None:
+                        return 0, []
+                    return _merge_adj_factor_store(
+                        repo.store.data_dir / "adj_factor_etf" / "all.parquet", new_data, metadata=metadata,
+                    )
                 # 扶摇等自定义源对 ETF 直接空返回, 与「该 ETF 无除权」无法区分;
-                # 有 TickFlow 除权能力时回退, 否则 ETF 日K永远不复权。
+                # 只有 TickFlow 原生权限存在时才能回退, 自定义源补授的能力不代表
+                # TickFlow 可用, 否则盘后同步会对每只 ETF 发起注定失败的请求。
                 if asset_type == "etf":
+                    if not _tickflow_has_capability(Cap.ADJ_FACTOR):
+                        raise ProviderRequestError(
+                            f"ETF 复权因子来源 {provider_name} 未确认覆盖，TickFlow 无复权权限",
+                        )
                     logger.info(
                         "custom adj_factor provider %s returned no ETF rows, falling back to TickFlow",
                         provider_name,
@@ -735,9 +755,13 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
                     repo.store.data_dir / factor_dir / "all.parquet", new_data, metadata=metadata,
                 )
                 return added, affected
+        elif asset_type == "etf" and preferences.load().get("etf_adj_factor_provider"):
+            raise ProviderRequestError(f"ETF 复权因子数据源 {provider_name} 不可用")
         # 自定义源未配置 adj_factor → 回退 TickFlow
 
     if not capset.has(Cap.ADJ_FACTOR):
+        if asset_type == "etf":
+            raise ProviderRequestError("ETF 复权因子来源不可用")
         _log_cap_unavailable("adj_factor", "除权因子同步")
         return 0, []
 
@@ -1508,16 +1532,25 @@ def fetch_adj_factor_single(
     返回结构: symbol, trade_date, ex_factor (空 DataFrame 表示无除权事件或拉取失败)。
     与 _apply_adj_factor / compute_enriched 的 factors 参数格式一致。
     """
-    provider_name = preferences.get_adj_factor_provider()
+    provider_name = preferences.get_etf_adj_factor_provider() if asset_type == "etf" else preferences.get_adj_factor_provider()
     if provider_name != "tickflow":
         from app.data_providers import custom
 
         if custom.provider_has_dataset(provider_name, "adj_factor"):
-            frame = custom.get_provider(provider_name).get_adj_factors(
+            provider = custom.get_provider(provider_name)
+            frame = provider.get_adj_factors(
                 [symbol], start_time=None, end_time=None, asset_type=asset_type,
             )
-            if not frame.is_empty() or asset_type != "etf":
+            if not frame.is_empty() or asset_type != "etf" or asset_type in getattr(provider, "confirmed_empty_assets", ()):
                 return frame
+            if not _tickflow_has_capability(Cap.ADJ_FACTOR):
+                if strict:
+                    raise ProviderRequestError("ETF 复权因子数据源不可用")
+                return frame
+        elif asset_type == "etf" and preferences.load().get("etf_adj_factor_provider"):
+            if strict:
+                raise ProviderRequestError(f"ETF 复权因子数据源 {provider_name} 不可用")
+            return pl.DataFrame()
     if capset is not None and not capset.has(Cap.ADJ_FACTOR):
         return pl.DataFrame()
     tf = get_client()

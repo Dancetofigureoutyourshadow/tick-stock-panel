@@ -30,6 +30,7 @@ from app.parquet import parquet_glob
 from app.repository import KlineRepository
 from app.services import index_sync, instrument_sync, kline_sync
 from app.services import preferences as _prefs
+from app.services.pipeline_jobs import JobCancelledError
 from app.tickflow.pools import get_pool
 
 logger = logging.getLogger(__name__)
@@ -126,8 +127,9 @@ class PipelineStageError(RuntimeError):
     不再"部分失败却报成功"。
     """
 
-    def __init__(self, errors: list[str]) -> None:
+    def __init__(self, errors: list[str], result: dict | None = None) -> None:
         self.errors = errors
+        self.result = result
         super().__init__("盘后管道部分阶段失败: " + "; ".join(errors))
 
 
@@ -149,8 +151,7 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     这里只读 parquet; 维表缺失时仅剩自选, 宁缺毋假 (不塞演示标的),
     由上游按空池结果如实呈现。
 
-    repo 传入时过滤自选里的指数 symbol (指数日K走独立 kline_index_* 存储,
-    进股票池会污染 kline_daily/kline_minute)。ETF 刻意保留 (既有行为)。
+    repo 传入时过滤指数和 ETF。两类资产均有独立的日K存储。
     """
     base: set[str] = set(get_pool("watchlist"))
     inst_path = Path(settings.data_dir) / "instruments" / "instruments.parquet"
@@ -164,6 +165,7 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
         logger.warning("instruments 维表缺失, 标的池仅剩自选 %d 只", len(base))
     if repo is not None:
         base -= set(repo.get_index_symbol_set())
+        base -= repo.get_etf_symbol_set()
     return sorted(base)
 
 
@@ -266,6 +268,7 @@ def run_now(
     # 日K范围拉取的起点(分支3补缺口/分支4首次/数据修正); 实时增量/跳过时为 None。
     # 供 Step 1.5 除权因子回溯范围对齐: 范围拉取→用日K范围, 非范围→最近N天兜底。
     daily_range_start: _date | None = None
+    daily_failed_symbols: list[str] = []
 
     # A 股日K拉取开关(默认开);关闭时跳过日K同步,保留已有数据。
     # 数据修正(override_start_date)时即使关闭开关也强制拉取 — 修正就是来补数据的。
@@ -347,6 +350,7 @@ def run_now(
             start_date=_dt.combine(start_date, _dt.min.time()),
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
+            failed_out=daily_failed_symbols,
         )
         gap_days = (today - start_date).days
         new_daily_days = gap_days
@@ -367,11 +371,14 @@ def run_now(
             start_date=_dt.combine(start_date, _dt.min.time()),
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
+            failed_out=daily_failed_symbols,
         )
         new_daily_days = 365
         emit("sync_daily", 45, "日K 完成")
         logger.info("sync_daily: [%s ~ %s] done", start_date, today)
     _invalidate("daily")
+    if daily_failed_symbols:
+        stage_errors.append(f"股票日K获取失败: {len(daily_failed_symbols)} 只")
 
     # 完整性修复时删除股票 enriched 的坏分区: 增量重算只算 enriched 里不存在
     # 的日期, 盘中快照日分区已存在(虽是错的), 不删永远不会被重算。删除后
@@ -394,9 +401,13 @@ def run_now(
     # 这里检测并**可见化**(WARNING + 计入结果), 让掉队标的不再隐形。
     # (自动回补暂不做 —— 需带退市判定, 否则对已退市标的每轮空拉浪费 API 额度。)
     lagging_symbols: list[str] = []
+    lagging_etfs: list[str] = []
     if pull_a_share and latest_daily:
         try:
             lagging_symbols = repo.symbols_lagging(today, min_gap_days=3)
+            etf_symbol_set = repo.get_etf_symbol_set()
+            lagging_etfs = [symbol for symbol in lagging_symbols if symbol in etf_symbol_set]
+            lagging_symbols = [symbol for symbol in lagging_symbols if symbol not in etf_symbol_set]
             if lagging_symbols:
                 logger.warning("日K新鲜度: %d 只标的落后 >3 日 (停牌/退市/拉取失败; 样例: %s)",
                                len(lagging_symbols), lagging_symbols[:10])
@@ -415,7 +426,7 @@ def run_now(
     can_sync_adj = capset.has(Cap.ADJ_FACTOR) or adj_provider != "tickflow"
     if can_sync_adj:
         from datetime import datetime, timedelta
-        adj_end = datetime.now()
+        adj_end = cn_now()
         if daily_range_start is not None:
             adj_start = datetime.combine(daily_range_start, datetime.min.time())
         else:
@@ -570,6 +581,7 @@ def run_now(
     index_count = 0
     etf_count = 0
     etf_adj_symbols = 0
+    etf_daily_failed_symbols: list[str] = []
     pull_index = _prefs.get_pipeline_pull_index()
     pull_etf = _prefs.get_pipeline_pull_etf()
 
@@ -644,18 +656,27 @@ def run_now(
                     etf_start = etf_stale_day
                 etf_start_time = _dt.combine(etf_start, _dt.min.time(), CN_TZ)
                 affected_etfs: list[str] = []
-                if etf_symbols and can_sync_adj:
+                etf_factor_provider = _prefs.get_etf_adj_factor_provider()
+                if etf_symbols and (can_sync_adj or etf_factor_provider != "tickflow"):
                     def _etf_adj_chunk(cur: int, tot: int) -> None:
                         emit("sync_index", 88, f"ETF 除权因子批次 {cur}/{tot}", skip_log=cur < tot)
 
                     emit("sync_index", 88, "同步 ETF 除权因子…")
-                    _, affected_etfs = index_sync.sync_etf_adj_factor(
-                        etf_symbols, repo, capset, start_time=etf_start_time, end_time=cn_now(),
-                        on_chunk_done=_etf_adj_chunk,
-                    )
-                    etf_adj_symbols = len(affected_etfs)
-                    _invalidate("storage")
-                    emit("sync_index", 88, f"ETF 除权因子完成,{etf_adj_symbols} 只")
+                    try:
+                        _, affected_etfs = index_sync.sync_etf_adj_factor(
+                            etf_symbols, repo, capset, start_time=etf_start_time, end_time=cn_now(),
+                            on_chunk_done=_etf_adj_chunk,
+                        )
+                    except JobCancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("ETF 复权因子同步失败: %s", exc)
+                        stage_errors.append(f"ETF 复权因子同步: {exc}")
+                    else:
+                        etf_adj_symbols = len(affected_etfs)
+                        _refresh_single_view(repo, "adj_factor_etf")
+                        _invalidate("storage")
+                        emit("sync_index", 88, f"ETF 除权因子完成,{etf_adj_symbols} 只")
 
                 def _etf_chunk(cur: int, tot: int) -> None:
                     emit("sync_index", 88, f"ETF 日K批次 {cur}/{tot}",
@@ -668,7 +689,10 @@ def run_now(
                     end_date=_dt.combine(today, _dt.min.time(), CN_TZ),
                     on_chunk_done=_etf_chunk,
                     affected_symbols=affected_etfs,
+                    failed_out=etf_daily_failed_symbols,
                 )
+                if etf_daily_failed_symbols:
+                    stage_errors.append(f"ETF 日K获取失败: {len(etf_daily_failed_symbols)} 只")
                 emit("sync_index", 88, f"ETF 日K完成,{written_etf_daily} 行")
                 _invalidate("etf_instruments")
                 _invalidate("etf_daily")
@@ -681,6 +705,8 @@ def run_now(
                 f"同步完成,指数 {index_count} 只/{written_index_daily} 行, ETF {etf_count} 只/{written_etf_daily} 行"
                 + (f", ETF复权 {etf_adj_symbols} 只" if etf_adj_symbols else ""),
             )
+        except JobCancelledError:
+            raise
         except Exception as e:  # noqa: BLE001
             logger.warning("sync_index/etf failed: %s", e)
             emit("sync_index", 89, f"指数/ETF同步失败:{e}")
@@ -840,6 +866,10 @@ def run_now(
         "mainline_rows": mainline_rows,
         "paper_settle": paper_summary,
         "lagging_symbols": len(lagging_symbols),
+        "lagging_symbol_codes": lagging_symbols,
+        "legacy_etf_symbols_in_stock_daily": lagging_etfs,
+        "daily_failed_symbols": daily_failed_symbols,
+        "etf_daily_failed_symbols": etf_daily_failed_symbols,
         "enriched_total_days": enriched_total_days,
         "integrity_repair_from": repair_start.isoformat() if repair_start else None,
         "integrity_issues": len(integrity_issues),
@@ -873,7 +903,7 @@ def run_now(
     # 有阶段软失败: 进度协议已走完(done/100, 前端进度条正常收尾), 但数据可能陈旧,
     # 抛出让上层 job_store 把终态标记为 failed —— 不再"部分失败却报成功"。
     if stage_errors:
-        raise PipelineStageError(stage_errors)
+        raise PipelineStageError(stage_errors, result)
 
     return result
 
@@ -1122,7 +1152,6 @@ def _run_tracked(fn, job_label: str) -> bool:
     返回 True 仅表示任务已成功并且执行槽已释放。
     """
     from app.services.pipeline_jobs import (
-        JobCancelledError,
         job_store,
         release_run_slot,
         run_with_capacity,
@@ -1151,6 +1180,9 @@ def _run_tracked(fn, job_label: str) -> bool:
     except JobCancelledError:
         # 已由 terminate() 标记失败(卡死/手动取消), 拉取线程在分块回调处自行退出
         logger.warning("scheduled %s cancelled: job_id=%s", job_label, job_id)
+    except PipelineStageError as exc:
+        logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
+        job_store.fail(job_id, f"scheduled {job_label} failed: {exc}", result=exc.result)
     except Exception as exc:
         logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
         job_store.fail(job_id, f"scheduled {job_label} failed: {exc}")

@@ -323,7 +323,7 @@ class JobStore:
             self._publish_summary(j)
             self._write_file(j)
 
-    def fail(self, job_id: str, error: str) -> None:
+    def fail(self, job_id: str, error: str, *, result: Any = None) -> None:
         with self._lock:
             j = self._active_jobs.pop(job_id, None)
             if not j:
@@ -331,6 +331,8 @@ class JobStore:
             j["status"] = "failed"
             j["finished_at"] = datetime.utcnow().isoformat(timespec="seconds") + "Z"
             j["error"] = error
+            if result is not None:
+                j["result"] = result
             j["duration_s"] = _duration_s(j)
             if self._active_id == job_id:
                 self._active_id = None

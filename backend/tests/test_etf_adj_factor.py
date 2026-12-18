@@ -22,6 +22,7 @@ from app.data_providers.custom.provider import GenericHTTPProvider
 from app.jobs import daily_pipeline
 from app.market_time import CN_TZ
 from app.services import data_integrity, index_sync, kline_sync, minute_adjust, preferences
+from app.tickflow import policy
 from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
 from app.tickflow.repository import DataStore, KlineRepository
 
@@ -361,6 +362,7 @@ def test_sync_adj_factor_etf_custom_empty_falls_back_to_tickflow(tmp_path, monke
         lambda name, dataset: name == "fuyao" and dataset == "adj_factor",
     )
     monkeypatch.setattr(custom_sources, "get_provider", lambda name: _EmptyETF())
+    monkeypatch.setattr(policy, "cached_tickflow_capabilities", _capset)
 
     class _Klines:
         def ex_factors(self, symbols, **kwargs):
@@ -382,3 +384,80 @@ def test_sync_adj_factor_etf_custom_empty_falls_back_to_tickflow(tmp_path, monke
     assert affected == [ETF]
     stored = pl.read_parquet(tmp_path / "adj_factor_etf" / "all.parquet")
     assert stored["ex_factor"][0] == pytest.approx(EX_FACTOR)
+
+
+def test_sync_adj_factor_etf_custom_empty_does_not_use_custom_grant_as_tickflow_access(
+    etf_pipeline, monkeypatch,
+):
+    repo, _, _ = etf_pipeline
+    monkeypatch.setattr(kline_sync.preferences, "get_adj_factor_provider", lambda: "fuyao")
+    monkeypatch.setattr(
+        custom,
+        "provider_has_dataset",
+        lambda name, dataset: name == "fuyao" and dataset == "adj_factor",
+    )
+    monkeypatch.setattr(custom, "get_provider", lambda name: SimpleNamespace(
+        get_adj_factors=lambda *args, **kwargs: pl.DataFrame(
+            schema={
+                "symbol": pl.String,
+                "trade_date": pl.Date,
+                "ex_factor": pl.Float64,
+            },
+        ),
+    ))
+    monkeypatch.setattr(policy, "cached_tickflow_capabilities", CapabilitySet)
+    monkeypatch.setattr(kline_sync, "get_client", lambda: pytest.fail("不得请求无权限的 TickFlow"))
+
+    # The active capset includes the custom provider's ADJ_FACTOR grant.
+    with pytest.raises(ProviderRequestError, match="ETF 复权因子"):
+        kline_sync.sync_adj_factor([ETF], repo, _capset(), asset_type="etf")
+
+
+def test_daily_pipeline_continues_etf_daily_sync_without_native_factor_access(
+    etf_pipeline, monkeypatch,
+):
+    repo, _, _ = etf_pipeline
+    monkeypatch.setattr(preferences, "get_adj_factor_provider", lambda: "fuyao")
+    monkeypatch.setattr(
+        custom,
+        "provider_has_dataset",
+        lambda name, dataset: name == "fuyao" and dataset == "adj_factor",
+    )
+    empty = pl.DataFrame(
+        schema={
+            "symbol": pl.String,
+            "trade_date": pl.Date,
+            "ex_factor": pl.Float64,
+        },
+    )
+    monkeypatch.setattr(custom, "get_provider", lambda name: SimpleNamespace(
+        get_adj_factors=lambda *args, **kwargs: empty,
+    ))
+    monkeypatch.setattr(policy, "cached_tickflow_capabilities", CapabilitySet)
+    monkeypatch.setattr(kline_sync, "get_client", lambda: pytest.fail("不得请求无权限的 TickFlow"))
+
+    with pytest.raises(daily_pipeline.PipelineStageError, match="ETF 复权因子") as exc:
+        daily_pipeline.run_now(repo, _capset())
+
+    result = exc.value.result
+    assert result["etf_daily_rows"] == 1
+    assert result["etf_adj_factor_symbols"] == 0
+    assert len(result["stage_errors"]) == 1
+    assert repo.get_etf_daily(BANK, LATEST, LATEST)["raw_close"][0] == pytest.approx(0.892)
+
+
+def test_etf_confirmed_no_events_advances_coverage(etf_pipeline, tmp_path, monkeypatch):
+    repo, _, _ = etf_pipeline
+    monkeypatch.setattr(preferences, "get_etf_adj_factor_provider", lambda: "eltdx_etf")
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda *_: True)
+    monkeypatch.setattr(custom, "get_provider", lambda _: SimpleNamespace(
+        confirmed_empty_assets={"etf"},
+        get_adj_factors=lambda *_, **__: pl.DataFrame(schema={
+            "symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64,
+        }),
+    ))
+    now = daily_pipeline.cn_now()
+    assert index_sync.sync_etf_adj_factor([BANK], repo, CapabilitySet(), now, now) == (0, [])
+    path = tmp_path / "adj_factor_etf" / "all.parquet"
+    assert pl.read_parquet(path).is_empty()
+    assert pl.read_parquet_metadata(path)["etf_through"] == now.date().isoformat()

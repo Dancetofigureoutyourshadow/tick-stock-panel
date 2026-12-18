@@ -137,6 +137,25 @@ def test_detail_adjustment_uses_selected_source_without_tickflow_permission(monk
     assert get_factors.call_args.kwargs["asset_type"] == "etf"
 
 
+def test_etf_adjustment_empty_custom_source_does_not_call_tickflow_without_native_access(monkeypatch):
+    monkeypatch.setattr(kline_sync.preferences, "get_adj_factor_provider", lambda: "test")
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda *a: True)
+    monkeypatch.setattr(
+        custom,
+        "get_provider",
+        lambda _: SimpleNamespace(
+            get_adj_factors=lambda *args, **kwargs: pl.DataFrame(
+                schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
+            ),
+        ),
+    )
+    monkeypatch.setattr(kline_sync, "_tickflow_has_capability", lambda cap: False)
+    monkeypatch.setattr(kline_sync, "get_client", Mock(side_effect=AssertionError("wrong source")))
+
+    with pytest.raises(kline_sync.ProviderRequestError, match="ETF 复权因子数据源不可用"):
+        kline_sync.fetch_adj_factor_single(ETF, asset_type="etf", strict=True)
+
+
 def test_adjustment_failure_cannot_be_published_as_unadjusted_history(monkeypatch):
     capset = CapabilitySet()
     capset.grant(Cap.ADJ_FACTOR)

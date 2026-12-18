@@ -1,0 +1,8 @@
+name: eltdx_etf
+display_name: 通达信 ETF 权息
+runtime: none
+entry: app.plugins.eltdx_etf.provider:Provider
+check: app.plugins.eltdx_etf.provider:availability
+datasets: [adj_factor]
+description: 沪深 ETF 单事件因子。使用通达信权息记录和不复权日线，不提供个股因子。
+install_hint: 需要与 ELTDX 分钟源相同的 eltdx 3.3.7 依赖。

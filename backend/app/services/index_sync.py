@@ -95,6 +95,13 @@ def _fetch_instruments_by_type(instrument_type: str, asset_type_label: str) -> p
                 symbol = item.get("symbol")
                 if not symbol:
                     continue
+                # 上交所 ETF 认购代码和认购款代码由供应商同列在 ETF 维表中。
+                # 仅排除具备上游明确标记的记录，缺少上市日期本身不能判定不可交易。
+                if instrument_type == "etf" and str(symbol).endswith(".SH"):
+                    code = str(symbol).partition(".")[0]
+                    listing_date = (item.get("ext") or {}).get("listing_date")
+                    if (code.endswith("3") and listing_date == "1970-01-01") or item.get("name") == "认购款":
+                        continue
                 rows.append({
                     "symbol": str(symbol),
                     "name": item.get("name") or str(symbol),
@@ -399,7 +406,7 @@ def sync_etf_adj_factor(
             if day < earliest and part.is_dir():
                 earliest = day
     # 范围与因子同文件原子发布。切换数据源或标的池后不能沿用旧范围。
-    provider = preferences.get_adj_factor_provider()
+    provider = preferences.get_etf_adj_factor_provider()
     scope = hashlib.sha256("\n".join([provider, *sorted(symbols)]).encode()).hexdigest()
     history_start = datetime.combine(earliest, datetime.min.time(), CN_TZ)
     start = history_start
@@ -464,6 +471,7 @@ def sync_and_persist_etf_daily(
     symbols_override: list[str] | None = None,
     on_chunk_done: Callable[[int, int], None] | None = None,
     affected_symbols: list[str] | None = None,
+    failed_out: list[str] | None = None,
 ) -> int:
     """同步 ETF 日K到独立 kline_etf_* parquet,并计算 ETF enriched。
     on_chunk_done(current, total) 每个批次完成后回调。
@@ -529,14 +537,15 @@ def sync_and_persist_etf_daily(
             batch_size=None,
             start_time=start_time,
             end_time=end_time,
+            failed_out=failed_out,
         )
+        if on_chunk_done:
+            on_chunk_done(i + 1, len(chunks))
         if raw.is_empty():
             continue
 
         total_rows += _persist_etf_frame(raw)
         logger.info("etf daily synced: %d/%d chunks, +%d rows", i + 1, len(chunks), raw.height)
-        if on_chunk_done:
-            on_chunk_done(i + 1, len(chunks))
         del raw
         gc.collect()
 

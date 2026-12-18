@@ -615,6 +615,11 @@ def get_adj_factor_provider() -> str:
     return _validated_provider(configured_adj_factor_provider(), "adj_factor_provider")
 
 
+def get_etf_adj_factor_provider() -> str:
+    """Optional asset-specific route. Keep explicit unavailable routes visible."""
+    return str(load().get("etf_adj_factor_provider") or get_adj_factor_provider()).lower()
+
+
 def configured_adj_factor_provider() -> str:
     return str(load().get("adj_factor_provider", "tickflow") or "tickflow").lower()
 

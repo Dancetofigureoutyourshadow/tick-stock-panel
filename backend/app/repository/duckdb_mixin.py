@@ -270,12 +270,12 @@ class DuckDBMixin:
             cutoff = reference_date - timedelta(days=min_gap_days)
             rows = self.execute_all(
                 "SELECT symbol, max(date) AS mx FROM kline_daily "
-                "GROUP BY symbol HAVING max(date) < ? ORDER BY mx",
-                [cutoff],
+                "WHERE date <= ? GROUP BY symbol HAVING max(date) < ? ORDER BY mx, symbol",
+                [reference_date, cutoff],
             )
             return [r[0] for r in rows if r and r[0]]
-        except Exception:  # noqa: BLE001 — 缺口检查失败时不自动触发补数
-            logger.warning("查询日线缺口失败，跳过本轮自动补数", exc_info=True)
+        except duckdb.CatalogException:
+            # 空库未建立日线视图。
             return []
 
     def _latest_enriched_date_duckdb(self) -> date | None:

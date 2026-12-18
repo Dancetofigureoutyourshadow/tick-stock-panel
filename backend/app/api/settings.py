@@ -558,6 +558,7 @@ class MinuteSyncPrefs(BaseModel):
 class DataProvidersIn(BaseModel):
     daily_data_provider: str | None = None
     adj_factor_provider: str | None = None
+    etf_adj_factor_provider: str | None = None
     minute_data_provider: str | None = None
     full_minute_data_provider: str | None = None
     depth5_data_provider: str | None = None
@@ -658,6 +659,7 @@ def get_preferences() -> dict:
         "minute_refresh_interval": preferences.get_minute_refresh_interval(),
         "daily_data_provider": preferences.get_daily_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
+        "etf_adj_factor_provider": preferences.get_etf_adj_factor_provider(),
         "minute_data_provider": preferences.get_minute_data_provider(),
         "full_minute_data_provider": preferences.get_full_minute_data_provider(),
         "minute_history_days": _minute_history_days(),

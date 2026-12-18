@@ -99,6 +99,36 @@ def test_etf_market_order_intraday_waits_for_next_open(data_dir, monkeypatch):
     assert paper.get_order(data_dir, order["id"])["fill_price"] == pytest.approx(paper.apply_slippage(10.5, "buy", 5.0))
 
 
+def test_matcher_rejects_same_day_stock_sale(data_dir, monkeypatch):
+    """撮合层应独立阻止 T+1 卖出，即使订单绕过下单时可卖数量预检。"""
+    _freeze(monkeypatch, DAY, time(8, 0))
+    paper.create_account(data_dir, 1_000_000)
+    buy, err = paper.create_order(
+        data_dir, SYM, "buy", qty=100, order_type="close",
+        asset_type="stock", ref_price=10.0,
+    )
+    assert err is None
+    assert paper.settle_day(data_dir, DAY.isoformat())["filled"] == 1
+    assert paper.get_order(data_dir, buy["id"])["status"] == "filled"
+
+    sell = {
+        "id": "bypassed-t1-precheck",
+        "symbol": SYM,
+        "asset_type": "stock",
+        "side": "sell",
+        "qty": 100,
+        "order_type": "close",
+        "status": "pending",
+        "created_at": paper._now_iso(),
+    }
+    assert paper._fill_order(data_dir, sell, 10.8, DAY.isoformat()) is None
+
+    assert sell["status"] == "expired"
+    assert "T+1" in sell["reason"]
+    assert len(paper.load_fills(data_dir)) == 1
+    assert paper.sell_capacity(data_dir, SYM) == (0, 0)
+
+
 def test_limit_queue_intraday_waits_for_next_open(data_dir, monkeypatch):
     """盘中触及涨停转排队 (10:00): 当日开盘价 10.2 在排队之前已打印, 当日结算不得成交。"""
     _freeze(monkeypatch, DAY, time(10, 0))

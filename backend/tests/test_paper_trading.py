@@ -444,8 +444,13 @@ def test_round_trips_fifo_stats(tmp_path):
     assert len(rounds) == 2
     # FIFO: 先平 10 元批次 100 股, 再平 11 元批次 50 股
     assert rounds[0]["qty"] == 100 and rounds[0]["open_date"] == day.isoformat()
+    assert rounds[0]["buy_price"] == 10.0 and rounds[0]["sell_price"] == 12.0
+    assert rounds[0]["buy_fee"] == 5.0
+    assert rounds[0]["close_order_id"] == "o3"
     assert rounds[0]["pnl"] == pytest.approx(12.0 * 100 - (10.0 * 100 + 5.0) - (5.0 + 18.0) * 100 / 150, rel=1e-3)
     assert rounds[1]["qty"] == 50
+    assert rounds[1]["buy_price"] == 11.0 and rounds[1]["sell_price"] == 12.0
+    assert rounds[1]["buy_fee"] == 2.5
     st = paper.stats(tmp_path)
     assert st["rounds"] == 2 and st["win_rate"] == 100.0
 

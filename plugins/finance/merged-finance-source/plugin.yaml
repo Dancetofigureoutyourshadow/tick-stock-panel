@@ -1,0 +1,23 @@
+name: merged_finance_source
+version: 1.0.0
+plugin_api_version: 1
+display_name: 合并财务插件
+author: 本地数据源扩展
+runtime: none
+entry: provider:Provider
+check: provider:availability
+requires_app: '>=0.3.24'
+requires_python: '>=3.11'
+requires: [polars, 'baostock>=0.9.4,<0.10']
+platforms: [any]
+datasets: [financial]
+description: |
+  将包内 baostock 财务/估值/季度探针、包内巨潮股本事件与宿主保留的内置扶摇财报组合为一个独立财务来源。
+  股本事件只使用包内巨潮实现；指标和三大报表优先使用扶摇，包内 baostock 补充缺失的报告期与字段。
+  不查询、不需要或修改旧 baostock_source 与 cninfo_shares 外置插件；本插件不会改写扶摇的路由、凭据或生命周期。
+usage_notes:
+  - 股本事件只使用包内巨潮实现（来源标识沿用 cninfo_shares）；baostock 的季度 totalShare 不符合股本事件契约，不作为回退。
+  - metrics、income、balance_sheet、cash_flow 按扶摇优先、包内 baostock 补充；相同报告期冲突保留扶摇值并记录来源与冲突。
+  - 旧 baostock_source 和 cninfo_shares 外置插件无需安装或启用，可以直接卸载。fuyao 是宿主保留的内置来源，继续通过宿主 registry 解析；其缺失会显式标记为 missing/degraded，不会误报成功。
+  - fetch_valuations 和 fetch_financial_quarters 使用包内 baostock 实现，不通过宿主 registry 查找 baostock_source。
+  - 后端 Python 环境需安装 polars 与 baostock>=0.9.4,<0.10；巨潮股本请求还需要系统 openssl。

@@ -369,19 +369,110 @@ def test_client_rejects_vendor_failure_or_schema_change(payload, monkeypatch):
         client.close()
 
 
-def test_rate_limit_is_not_retried_and_transport_errors_are_bounded(monkeypatch):
-    monkeypatch.setattr(client_module.time, "sleep", lambda _seconds: None)
+@pytest.mark.parametrize("endpoint", ["mkline", "query"])
+def test_rate_limit_retries_after_ten_seconds(endpoint, monkeypatch):
     requests = []
+    pauses = []
 
     def handle(request):
         requests.append(request)
-        return httpx.Response(429)
+        if len(requests) == 1:
+            return httpx.Response(429)
+        code = request.url.params.get("param", "").split(",")[0] or "sz000001"
+        data = {"m1": [bar()]} if endpoint == "mkline" else {"data": []}
+        return httpx.Response(200, json={"code": 0, "data": {code: data}})
 
-    client = client_module.TencentClient(transport=httpx.MockTransport(handle))
-    with pytest.raises(ProviderRequestError, match="429"):
-        client.minute_page("sz000001", date(2026, 11, 16))
-    assert len(requests) == 1
-    client.close()
+    monkeypatch.setattr(client_module, "_pause", lambda seconds, _cancelled: pauses.append(seconds))
+    client = client_module.TencentClient(transport=httpx.MockTransport(handle), request_rate=100)
+    try:
+        if endpoint == "mkline":
+            assert client.minute_page("sz000001", date(2026, 11, 16)) == [bar()]
+        else:
+            assert client.timeline("sz000001") == {}
+        assert len(requests) == 2
+        assert pauses == [10.0]
+        assert client.stats_snapshot() == {
+            "requests": 2, "rate_limits": 1, "retries": 1, "failures": 0,
+        }
+    finally:
+        client.close()
+
+
+def test_rate_limit_retries_after_each_ten_second_wait(monkeypatch):
+    requests = []
+    pauses = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) < 4:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"code": 0, "data": {"sz000001": {"m1": [bar()]}}})
+
+    monkeypatch.setattr(client_module, "_pause", lambda seconds, _cancelled: pauses.append(seconds))
+    client = client_module.TencentClient(
+        transport=httpx.MockTransport(handle),
+        request_rate=100,
+    )
+    try:
+        assert client.minute_page("sz000001", date(2026, 11, 16)) == [bar()]
+        assert len(requests) == 4
+        assert pauses == [10.0, 10.0, 10.0]
+        assert client.stats_snapshot() == {
+            "requests": 4, "rate_limits": 3, "retries": 3, "failures": 0,
+        }
+    finally:
+        client.close()
+
+
+def test_transport_retry_remains_available_after_repeated_rate_limits(monkeypatch):
+    requests = []
+    pauses = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) <= 2:
+            return httpx.Response(429)
+        if len(requests) == 3:
+            raise httpx.ConnectError("temporary network error", request=request)
+        return httpx.Response(200, json={"code": 0, "data": {"sz000001": {"m1": [bar()]}}})
+
+    monkeypatch.setattr(client_module, "_pause", lambda seconds, _cancelled: pauses.append(seconds))
+    client = client_module.TencentClient(transport=httpx.MockTransport(handle), request_rate=100)
+    try:
+        assert client.minute_page("sz000001", date(2026, 11, 16)) == [bar()]
+        assert len(requests) == 4
+        assert pauses == [10.0, 10.0, 0.5]
+        assert client.stats_snapshot() == {
+            "requests": 4, "rate_limits": 2, "retries": 3, "failures": 0,
+        }
+    finally:
+        client.close()
+
+
+def test_rate_limit_wait_can_be_cancelled(monkeypatch):
+    requests = []
+    client = client_module.TencentClient(
+        transport=httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(429)
+        ),
+        request_rate=100,
+    )
+    cancelled = threading.Event()
+
+    def cancel_during_wait(_seconds, event):
+        event.set()
+        raise client_module.CancelledError()
+
+    monkeypatch.setattr(client_module, "_pause", cancel_during_wait)
+    try:
+        with pytest.raises(client_module.CancelledError):
+            client.minute_page("sz000001", date(2026, 11, 16), cancelled=cancelled)
+        assert len(requests) == 1
+        assert client.stats_snapshot() == {
+            "requests": 1, "rate_limits": 1, "retries": 1, "failures": 0,
+        }
+    finally:
+        client.close()
 
 
 def test_install_and_standard_sync_use_the_plugin_without_other_providers(tmp_path, monkeypatch):
@@ -485,12 +576,12 @@ def test_minute_request_failure_propagates_without_reading_optional_timeline():
     assert not client.timeline_calls
 
 
-def test_three_symbols_overlap_only_within_the_same_page_date():
-    symbols = ["000001.SZ", "600000.SH", "510300.SH", "159915.SZ"]
-    codes = ["sz000001", "sh600000", "sh510300"]
+def test_five_symbols_overlap_and_each_paginates_independently():
+    symbols = ["000001.SZ", "600000.SH", "510300.SH", "159915.SZ", "512800.SH"]
+    codes = ["sz000001", "sh600000", "sh510300", "sz159915", "sh512800"]
     recent = date(2026, 11, 16)
     previous_cursor = date(2026, 11, 15)
-    barrier = threading.Barrier(3, timeout=2)
+    barrier = threading.Barrier(5, timeout=2)
     lock = threading.Lock()
     finished = set()
     peak = 0
@@ -501,14 +592,11 @@ def test_three_symbols_overlap_only_within_the_same_page_date():
             nonlocal active, peak
             with lock:
                 if end_day == previous_cursor:
-                    assert all((symbol_code, recent) in finished for symbol_code in codes)
-                if code == "sz159915":
-                    assert all((symbol_code, previous_cursor) in finished for symbol_code in codes)
+                    assert (code, recent) in finished
                 active += 1
                 peak = max(peak, active)
             try:
-                if code in codes:
-                    barrier.wait()
+                barrier.wait()
                 return super().minute_page(code, end_day, cancelled=cancelled)
             finally:
                 with lock:
@@ -517,7 +605,7 @@ def test_three_symbols_overlap_only_within_the_same_page_date():
 
     pages = {
         (code, cursor): [bar(day)]
-        for code in [*codes, "sz159915"]
+        for code in codes
         for cursor, day in [(recent, "20261116"), (previous_cursor, "20261113")]
     }
     client = ConcurrentClient(pages)
@@ -534,13 +622,13 @@ def test_three_symbols_overlap_only_within_the_same_page_date():
         datetime(2026, 11, 16, 23, 59),
         on_chunk_done=on_progress,
     )
-    assert peak == 3
-    assert frame.height == 8
-    assert frame.group_by("symbol").len()["len"].to_list() == [2] * 4
-    assert len(client.calls) == 8
-    assert sorted(client.timeline_calls) == sorted([*codes, "sz159915"])
-    assert progress[0] == (0, 4)
-    assert progress[-1] == (4, 4)
+    assert peak == 5
+    assert frame.height == 10
+    assert frame.group_by("symbol").len()["len"].to_list() == [2] * 5
+    assert len(client.calls) == 10
+    assert sorted(client.timeline_calls) == sorted(codes)
+    assert progress[0] == (0, 5)
+    assert progress[-1] == (5, 5)
     assert all(left[0] <= right[0] for left, right in pairwise(progress))
 
 
@@ -583,24 +671,24 @@ def test_cancellation_while_requests_are_running_stops_pages_and_joins_workers()
         )
     assert raised.value is cancellation
     assert active == 0
-    assert len(client.calls) == 3
+    assert len(client.calls) == 4
     assert callbacks >= 2
     assert not client.timeline_calls
 
 
 def test_stream_close_does_not_request_the_next_symbol_group_or_date(monkeypatch):
     day = date(2026, 11, 16)
-    codes = ["sz000001", "sh600000", "sh510300", "sz159915"]
+    codes = ["sz000001", "sh600000", "sh510300", "sz159915", "sh512800", "sh588000"]
     client = FakeClient({(code, day): [bar()] for code in codes})
     monkeypatch.setattr(provider_module, "OUTPUT_ROWS", 1)
     stream = Provider(client=client).iter_minute(
-        ["000001.SZ", "600000.SH", "510300.SH", "159915.SZ"],
+        ["000001.SZ", "600000.SH", "510300.SH", "159915.SZ", "512800.SH", "588000.SH"],
         start_time=datetime(2026, 11, 13),
     )
     assert next(stream).height == 1
     stream.close()
-    assert 1 <= len(client.calls) <= 3
-    assert all(code != "sz159915" and cursor == day for code, cursor in client.calls)
+    assert 1 <= len(client.calls) <= 5
+    assert all(code != "sh588000" and cursor == day for code, cursor in client.calls)
 
 
 def test_short_output_frames_keep_all_rows(monkeypatch):
@@ -613,28 +701,89 @@ def test_short_output_frames_keep_all_rows(monkeypatch):
     assert pl.concat(frames)["datetime"].n_unique() == 5
 
 
-@pytest.mark.parametrize("limited_endpoint", ["mkline", "query"])
-def test_429_stops_other_waiting_requests_and_is_not_optional(limited_endpoint):
+def test_exhausted_429_keeps_other_symbols_running_and_records_failure(monkeypatch):
     requests = []
+    pauses = []
 
     def handle(request):
         requests.append(request)
-        if request.url.path.endswith(limited_endpoint):
+        code = request.url.params.get("param", "").split(",")[0] or request.url.params["code"]
+        if (
+            code == "sz000001"
+            and request.url.path.endswith("mkline")
+            and sum(
+                item.url.path.endswith("mkline")
+                and item.url.params.get("param", "").split(",")[0] == code
+                for item in requests
+            ) < 3
+        ):
             return httpx.Response(429)
-        code = request.url.params["param"].split(",")[0]
-        return httpx.Response(200, json={"code": 0, "data": {code: {"m1": [bar()]}}})
+        data = {"m1": [bar()]} if request.url.path.endswith("mkline") else {"data": []}
+        return httpx.Response(200, json={"code": 0, "data": {code: data}})
 
-    client = client_module.TencentClient(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(client_module, "_pause", lambda seconds, _cancelled: pauses.append(seconds))
+    client = client_module.TencentClient(transport=httpx.MockTransport(handle), request_rate=100)
+    source = Provider(client=client)
+    frames = []
     try:
-        with pytest.raises(ProviderRequestError, match="429"):
-            Provider(client=client).get_minute(["000001.SZ", "600000.SH", "510300.SH"])
-        assert sum(request.url.path.endswith(limited_endpoint) for request in requests) == 1
-        assert requests[-1].url.path.endswith(limited_endpoint)
+        frames.extend(source.iter_minute(["000001.SZ", "600000.SH"]))
+        assert sum(request.url.path.endswith("mkline") for request in requests) == 4
+        assert sum(request.url.path.endswith("query") for request in requests) == 2
+        assert pauses == [10.0, 10.0]
+        assert source.last_request_stats == {
+            "requests": 6,
+            "rate_limits": 2,
+            "retries": 2,
+            "failures": 0,
+            "failed_symbols": 0,
+            "failed_symbol_samples": [],
+        }
+        assert sum(frame.filter(pl.col("symbol") == "000001.SZ").height for frame in frames) == 1
+        assert sum(frame.filter(pl.col("symbol") == "600000.SH").height for frame in frames) == 1
     finally:
         client.close()
 
 
-def test_client_shares_the_start_interval_across_concurrent_requests():
+def test_worker_pool_refills_as_each_symbol_finishes(monkeypatch):
+    monkeypatch.setattr(provider_module, "MAX_WORKERS", 2)
+    release_slow = threading.Event()
+    slow_finished = threading.Event()
+    fast_finished = threading.Event()
+    third_started_before_slow_finished = []
+    lock = threading.Lock()
+
+    class RefillClient(FakeClient):
+        def minute_page(self, code, end_day, *, cancelled=None):
+            if code == "sz000001":
+                release_slow.wait(timeout=2)
+                slow_finished.set()
+                return [bar()]
+            if code == "sh600000":
+                fast_finished.set()
+                return [bar()]
+            if code == "sz000002":
+                with lock:
+                    third_started_before_slow_finished.append(not slow_finished.is_set())
+                release_slow.set()
+                return [bar()]
+            raise AssertionError(code)
+
+    client = RefillClient()
+    try:
+        frame = Provider(client=client).get_minute(
+            ["000001.SZ", "600000.SH", "000002.SZ"],
+            start_time=datetime(2026, 11, 16),
+            end_time=datetime(2026, 11, 16, 23, 59),
+        )
+        assert fast_finished.is_set()
+        assert third_started_before_slow_finished == [True]
+        assert frame["symbol"].n_unique() == 3
+    finally:
+        release_slow.set()
+        client.close()
+
+
+def test_five_concurrent_requests_share_the_token_bucket_rate():
     starts = []
     lock = threading.Lock()
 
@@ -646,13 +795,14 @@ def test_client_shares_the_start_interval_across_concurrent_requests():
 
     client = client_module.TencentClient(transport=httpx.MockTransport(handle))
     try:
-        with ThreadPoolExecutor(max_workers=3) as executor:
+        codes = ["sz000001", "sh600000", "sh510300", "sz159915", "sh512800"]
+        with ThreadPoolExecutor(max_workers=5) as executor:
             results = list(executor.map(
                 lambda code: client.minute_page(code, date(2026, 11, 16)),
-                ["sz000001", "sh600000", "sh510300"],
+                codes,
             ))
         assert all(rows == [bar()] for rows in results)
-        assert len(starts) == 3
+        assert len(starts) == 5
         assert all(right - left >= 0.19 for left, right in pairwise(starts))
     finally:
         client.close()
@@ -743,7 +893,7 @@ def test_failed_sync_resumes_original_window_after_restart_and_skips_saved_days(
         ):
             kline_sync._write_minute_partition(frame, folder)
     saved = pl.read_parquet(folder / f"date={newer}" / "part.parquet")
-    assert saved.height == 720
+    assert saved.height == 960
     assert list((tmp_path / "plugin_cache").rglob("*.json"))
     second = FakeClient({
         **{(code, newer): recent_raw for code in codes},
@@ -754,7 +904,7 @@ def test_failed_sync_resumes_original_window_after_restart_and_skips_saved_days(
         symbols, datetime(2026, 11, 13, 15), datetime(2026, 11, 13, 16),
     ):
         kline_sync._write_minute_partition(frame, folder)
-    assert set(second.calls) == {(code, older) for code in codes} | {("sz159915", newer)}
+    assert set(second.calls) == {(code, older) for code in codes}
     assert not list((tmp_path / "plugin_cache").rglob("*.json"))
     for day in (newer, older):
         saved = pl.read_parquet(folder / f"date={day}" / "part.parquet")
@@ -808,7 +958,7 @@ def test_host_sync_resumes_after_latest_table_time_would_skip_other_symbols(tmp_
         with pytest.raises(ProviderRequestError, match="interrupted"):
             kline_sync.sync_and_persist_minute(symbols, repo, CapabilitySet(), days=1)
         assert repo.get_minute(symbols[0], newer).height == 240
-        assert repo.get_minute(symbols[-1], newer).is_empty()
+        assert repo.get_minute(symbols[-1], newer).height == 240
         monkeypatch.setattr(provider_module, "_now", lambda: datetime(2026, 11, 16, 8))
         second = FakeClient({
             **{(code, newer): recent_raw for code in codes},
@@ -816,7 +966,7 @@ def test_host_sync_resumes_after_latest_table_time_would_skip_other_symbols(tmp_
         })
         selected[0] = Provider(client=second)
         kline_sync.sync_and_persist_minute(symbols, repo, CapabilitySet(), days=1)
-        assert set(second.calls) == {(code, older) for code in codes} | {("sz159915", newer)}
+        assert set(second.calls) == {(code, older) for code in codes}
         for symbol in symbols:
             for day in (newer, older):
                 assert repo.get_minute(symbol, day).height == 240

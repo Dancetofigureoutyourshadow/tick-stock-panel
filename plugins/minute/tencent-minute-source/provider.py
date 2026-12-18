@@ -7,6 +7,7 @@ import math
 import re
 import tempfile
 import threading
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -24,7 +25,7 @@ from .client import TencentClient, TencentRateLimitError
 logger = logging.getLogger(__name__)
 BEIJING = ZoneInfo("Asia/Shanghai")
 MAX_PAGES = 32
-MAX_WORKERS = 3
+MAX_WORKERS = 5
 OUTPUT_ROWS = 50_000
 SCHEMA = {
     "symbol": pl.String,
@@ -194,6 +195,14 @@ class Provider:
         self.config = SimpleNamespace(datasets={"minute": {}})
         self._client = client if client is not None else TencentClient()
         self._resume_lock = threading.Lock()
+        self.last_request_stats = {
+            "requests": 0,
+            "rate_limits": 0,
+            "retries": 0,
+            "failures": 0,
+            "failed_symbols": 0,
+            "failed_symbol_samples": [],
+        }
 
     def _begin_resume(self, symbols, start, end, asset_type):
         key = hashlib.sha256("\0".join([asset_type, *sorted(symbols)]).encode()).hexdigest()
@@ -249,6 +258,12 @@ class Provider:
             return
         checkpoint = None
         complete = {}
+        failures = {}
+        stats_before = (
+            self._client.stats_snapshot()
+            if callable(getattr(self._client, "stats_snapshot", None))
+            else {}
+        )
         if resume and asset_type != "index":
             checkpoint, token, start, end = self._begin_resume(targets, start, end, asset_type)
             complete = _complete_days(targets, start, end, asset_type)
@@ -291,81 +306,106 @@ class Provider:
                 ], latest_day, timeline
             except CancelledError:
                 raise
-            except BaseException:
-                cancelled.set()
-                raise
 
         executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="tencent-minute")
         futures = {}
+        symbol_queue = deque()
+        timelines = {}
+        pages = {}
+        for symbol in targets:
+            if symbol.endswith(".BJ"):
+                logger.warning("腾讯暂无北交所完整分钟 K，跳过 %s", symbol)
+                current += 1
+                if on_chunk_done is not None:
+                    on_chunk_done(current, total)
+                continue
+            cursor = end.date()
+            if resume:
+                while cursor.weekday() >= 5:
+                    cursor -= timedelta(days=1)
+            if start is not None and cursor < start.date():
+                current += 1
+                if on_chunk_done is not None:
+                    on_chunk_done(current, total)
+                continue
+            symbol_queue.append((symbol, cursor))
+            timelines[symbol] = None
+            pages[symbol] = 0
         try:
-            for offset in range(0, total, MAX_WORKERS):
-                active = {}
-                for symbol in targets[offset:offset + MAX_WORKERS]:
-                    if symbol.endswith(".BJ"):
-                        logger.warning("腾讯暂无北交所完整分钟 K，跳过 %s", symbol)
+            while symbol_queue or futures:
+                while symbol_queue and len(futures) < MAX_WORKERS:
+                    symbol, cursor = symbol_queue.popleft()
+                    futures[executor.submit(fetch, symbol, cursor, timelines[symbol])] = (symbol, cursor)
+                done, _ = wait(futures, timeout=0.2, return_when=FIRST_COMPLETED)
+                if not done and on_chunk_done is not None:
+                    on_chunk_done(current, total)
+                for future in done:
+                    symbol, cursor = futures.pop(future)
+                    try:
+                        rows, latest_day, timelines[symbol] = future.result()
+                    except CancelledError:
+                        if not cancelled.is_set():
+                            raise
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        failures[symbol] = str(exc)
+                        logger.warning("腾讯分钟标的请求失败，保留断点待恢复 %s: %s", symbol, exc)
+                        current += 1
+                        if on_chunk_done is not None:
+                            on_chunk_done(current, total)
+                        continue
+                    pages[symbol] += 1
+                    if latest_day is None or start is None or latest_day <= start.date():
                         current += 1
                         if on_chunk_done is not None:
                             on_chunk_done(current, total)
                     else:
-                        active[symbol] = end.date()
-                timelines = dict.fromkeys(active)
-                pages = dict.fromkeys(active, 0)
-                while active:
-                    if resume:
-                        for symbol, cursor in list(active.items()):
-                            while cursor.weekday() >= 5:
-                                cursor -= timedelta(days=1)
-                            if start is not None and cursor < start.date():
-                                del active[symbol]
-                                current += 1
-                                if on_chunk_done is not None:
-                                    on_chunk_done(current, total)
-                            else:
-                                active[symbol] = cursor
-                        if not active:
-                            break
-                    cursor = max(active.values())
-                    if on_chunk_done is not None:
-                        on_chunk_done(current, total)
-                    futures = {
-                        executor.submit(fetch, symbol, cursor, timelines[symbol]): symbol
-                        for symbol in active if active[symbol] == cursor
-                    }
-                    while futures:
-                        done, _ = wait(futures, timeout=0.2, return_when=FIRST_COMPLETED)
-                        if not done and on_chunk_done is not None:
-                            on_chunk_done(current, total)
-                        for future in done:
-                            symbol = futures.pop(future)
-                            try:
-                                rows, latest_day, timelines[symbol] = future.result()
-                            except CancelledError:
-                                if not cancelled.is_set():
-                                    raise
-                                continue
-                            pages[symbol] += 1
-                            if latest_day is None or start is None or latest_day <= start.date():
-                                del active[symbol]
-                                current += 1
-                            else:
-                                if pages[symbol] >= MAX_PAGES:
-                                    raise ProviderRequestError("腾讯分钟分页达到上限，请缩小请求时间范围")
-                                active[symbol] = latest_day - timedelta(days=1)
-                            pending.extend(rows)
+                        if pages[symbol] >= MAX_PAGES:
+                            raise ProviderRequestError("腾讯分钟分页达到上限，请缩小请求时间范围")
+                        previous = latest_day - timedelta(days=1)
+                        if resume:
+                            while previous.weekday() >= 5:
+                                previous -= timedelta(days=1)
+                        if start is not None and previous < start.date():
+                            current += 1
                             if on_chunk_done is not None:
                                 on_chunk_done(current, total)
-                            while len(pending) >= OUTPUT_ROWS:
-                                frame = pl.DataFrame(pending[:OUTPUT_ROWS], schema=SCHEMA)
-                                del pending[:OUTPUT_ROWS]
-                                yield frame.sort("symbol", "datetime")
-                    if pending:
-                        yield pl.DataFrame(pending, schema=SCHEMA).sort("symbol", "datetime")
-                        pending = []
+                        else:
+                            symbol_queue.append((symbol, previous))
+                    pending.extend(rows)
+                    while len(pending) >= OUTPUT_ROWS:
+                        frame = pl.DataFrame(pending[:OUTPUT_ROWS], schema=SCHEMA)
+                        del pending[:OUTPUT_ROWS]
+                        yield frame.sort("symbol", "datetime")
+            if pending:
+                yield pl.DataFrame(pending, schema=SCHEMA).sort("symbol", "datetime")
+                pending = []
+            if failures:
+                sample = "; ".join(
+                    f"{symbol}: {failures[symbol]}" for symbol in sorted(failures)[:5]
+                )
+                raise ProviderRequestError(
+                    f"腾讯分钟同步有 {len(failures)} 个标的失败，断点已保留: {sample}"
+                )
         finally:
             cancelled.set()
             for future in futures:
                 future.cancel()
             executor.shutdown(wait=True, cancel_futures=True)
+            stats_after = (
+                self._client.stats_snapshot()
+                if callable(getattr(self._client, "stats_snapshot", None))
+                else {}
+            )
+            self.last_request_stats = {
+                key: max(0, stats_after.get(key, 0) - stats_before.get(key, 0))
+                for key in ("requests", "rate_limits", "retries", "failures")
+            }
+            self.last_request_stats.update({
+                "failed_symbols": len(failures),
+                "failed_symbol_samples": sorted(failures)[:10],
+            })
+            logger.info("腾讯分钟同步请求统计: %s", self.last_request_stats)
         if checkpoint is not None:
             self._finish_resume(checkpoint, token)
 

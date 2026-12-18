@@ -29,9 +29,9 @@
 - `freq != 1m`、`asset_type` 不支持、代码格式不符（如 `000001`、`000001.HK`）、
   起始时间晚于截止时间：抛 `ProviderRequestError`，**不发起任何网络请求**。
 - 字段异常、非有限值、OHLC 自相矛盾、分页返回截止日期以后的数据、达到分页上限：报错，不把失败伪装成合法空数据。
-- 每组 3 只标的，同一截止日期并发拉取，整轮完成后再向前翻页；只保留一组的在途任务，不提交全市场任务队列。
-- 所有线程共用请求节流，发起间隔至少 0.2 秒，超时 12 秒；仅网络错误与 HTTP 5xx 重试一次（间隔 0.5 秒）。
-- 任一端点 HTTP 429 立即终止本轮并停发后续请求，不重试；`trust_env=False`，不受环境代理变量影响。
+- 使用 5 个 worker 持续取任务；任一请求完成就补入下一个标的或该标的的前一页，不等待固定大小的一组结束，也不提交无界任务队列。
+- 5 个 worker 共用容量为 1、补充速率为每秒 5 个令牌的令牌桶，超时 12 秒；网络错误或 HTTP 5xx 的短暂失败最多额外重试一次，间隔 0.5 秒。429 使用独立计数，每次都等待 10 秒后重试。
+- 每次 HTTP 429 或限流异常均固定等待 10 秒后继续重试；不会因固定次数耗尽而取消全局任务。用户取消时等待可中断，并保留续拉断点。`trust_env=False`，不受环境代理变量影响。
 - `iter_minute` 每完成一组的一个日期就流式交付，单帧不超过 `OUTPUT_ROWS = 50_000` 行；宿主逐帧落盘。
 - `on_chunk_done` 在调用线程执行，取消异常原样上抛；等待限流/重试的线程立即退出，已发出的请求等待返回或超时后释放线程。
 
@@ -46,7 +46,7 @@
 
 ## 清单与依赖
 
-`plugin.yaml`：`name: tencent_minute`、`version: 1.1.0`、`plugin_api_version: 1`、
+`plugin.yaml`：`name: tencent_minute`、`version: 1.1.4`、`plugin_api_version: 1`、
 `runtime: none`、`entry: provider:Provider`、`datasets: [minute]`、
 `requires_app: '>=0.3.37,<0.4'`、`requires_python: '>=3.11'`、
 `requires: ['httpx>=0.27', 'polars>=1.44,<1.45']`。
@@ -59,7 +59,7 @@
 在仓库根目录执行：
 
 ```bash
-backend/.venv/bin/python plugins/minute/tencent-minute-source/build_package.py generated/tencent-minute-1.1.0.zip
+backend/.venv/bin/python plugins/minute/tencent-minute-source/build_package.py generated/tencent-minute-1.1.4.zip
 ```
 
 成品 ZIP 根目录仅包含 `plugin.yaml`、`provider.py`、`client.py`、`README.md`，不包含测试、缓存或额外目录层。
@@ -80,8 +80,9 @@ backend/.venv/bin/ruff check plugins/minute/tencent-minute-source
 ```
 
 2026-11-20 实测：53 项插件测试通过，ruff 无告警。测试使用假客户端与 `httpx.MockTransport`，
-覆盖标准 241 根整日、分页与停止条件、时区与成交额口径、北交所跳过、三路同日并发、
-有界任务与输出、调用线程取消、429 停发、完整/缺根/重复分钟判定、股票与 ETF 隔离、
+覆盖标准 241 根整日、分页与停止条件、时区与成交额口径、北交所跳过、五路同日并发、
+令牌桶节奏、每次 429 等待 10 秒后持续重试、有界任务与输出、调用线程取消、
+完整/缺根/重复分钟判定、股票与 ETF 隔离、
 当天刷新、重启后恢复原时间窗，以及「安装 ZIP → 宿主同步 → 失败后已写数据可查询 → 续拉」契约。
 
 2026-11-20 真实接口小样本：平安银行、贵州茅台、沪深 300 ETF，2026-11-18 至 2026-11-19，

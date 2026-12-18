@@ -19,7 +19,7 @@
 ```bash
 uv pip install --python backend/.venv/bin/python --only-binary eltdx -r plugins/minute/eltdx-minute-source/requirements.txt
 backend/.venv/bin/python plugins/minute/eltdx-minute-source/build_package.py \
-  generated/eltdx-minute-0.1.3.zip
+  generated/eltdx-minute-0.1.4.zip
 ```
 
 在「设置 → 导入与备份」导入 ZIP。已有旧版本时，重启后端以应用升级。

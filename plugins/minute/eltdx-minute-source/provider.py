@@ -28,7 +28,7 @@ SCHEMA = {
 }
 PAGE_SIZE = 800
 MAX_PAGES = 64
-WORKERS = 4
+MAX_WORKERS = 5
 OUTPUT_ROWS = 50_000
 OUTPUT_SYMBOLS = 50
 MINUTE_HISTORY_DAYS = 90
@@ -236,7 +236,7 @@ class Provider:
         completed = 0
         pending_symbols = 0
         with ThreadPoolExecutor(
-            max_workers=min(WORKERS, total), thread_name_prefix="eltdx-minute"
+            max_workers=min(MAX_WORKERS, total), thread_name_prefix="eltdx-minute"
         ) as executor:
             futures = [
                 executor.submit(self._fetch_symbol, symbol, start, end)

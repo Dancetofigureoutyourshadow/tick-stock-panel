@@ -24,6 +24,8 @@ _BATCH_SIZE = 100
 
 # 财务报表 + 历史股本表
 FINANCIAL_TABLES = ("metrics", "income", "balance_sheet", "cash_flow", "shares")
+# 定时任务只更新四张报告表的最新期，不执行股本整表替换。
+INCREMENTAL_REPORT_TABLES = ("metrics", "income", "balance_sheet", "cash_flow")
 
 
 # ================================================================
@@ -247,6 +249,37 @@ def _sync_one(
     if table == "shares":
         return _sync_table(table, symbols, data_dir, capset, latest_only=False)
     return _sync_history_table_for_symbols(table, symbols, data_dir, capset)
+
+
+def _sync_latest_report_table(
+    table: str,
+    symbols: list[str],
+    data_dir: Path,
+    capset: CapabilitySet,
+) -> int:
+    """只拉最新报告期并合并到已有历史，不补新标的全量历史。"""
+    latest = _fetch_table(table, symbols, capset, latest_only=True)
+    if latest.is_empty() or not {"symbol", "period_end"} <= set(latest.columns):
+        return 0
+    existing = get_financial_df(data_dir, table)
+    return _write_table(table, _merge_report_history(existing, latest), data_dir)
+
+
+def sync_latest_report_tables(
+    data_dir: Path,
+    capset: CapabilitySet,
+) -> dict[str, int]:
+    """同步四张报告表的最新期；不做股本整表替换，也不回扫历史。"""
+    if not capset.has(Cap.FINANCIAL) and not _financial_is_custom():
+        logger.info("sync_latest skipped: %s 不可用", _financial_capability_label())
+        return {}
+
+    symbols = _get_symbols(data_dir)
+    results: dict[str, int] = {}
+    for table in INCREMENTAL_REPORT_TABLES:
+        results[table] = _sync_latest_report_table(table, symbols, data_dir, capset)
+    _refresh_financials_views(data_dir)
+    return results
 
 
 def sync_metrics(data_dir: Path, capset: CapabilitySet) -> int:
@@ -514,6 +547,39 @@ class FinancialScheduler:
             with self._lock:
                 self._is_syncing = False
 
+    def _trigger_background(self, run_body, *, label: str) -> dict[str, int]:
+        if not self._capset or (not self._capset.has(Cap.FINANCIAL) and not _financial_is_custom()):
+            return {"started": False, "reason": "no FINANCIAL capability"}
+        with self._lock:
+            if self._is_syncing:
+                logger.info("financial sync trigger skipped: already running")
+                return {"started": False, "reason": "already running"}
+            self._is_syncing = True
+
+        def _bg() -> None:
+            try:
+                run_body()
+            except Exception as e:  # noqa: BLE001
+                logger.exception("background financial sync failed: %s", e)
+            finally:
+                with self._lock:
+                    self._is_syncing = False
+
+        threading.Thread(target=_bg, name="financial-sync", daemon=True).start()
+        logger.info("financial sync triggered in background: %s", label)
+        return {"started": True}
+
+    def trigger_incremental(self) -> dict[str, int]:
+        """后台同步四张报告表的最新期，不触发股本整表替换。"""
+        return self._trigger_background(self._run_incremental_body, label="latest reports")
+
+    def _run_incremental_body(self) -> dict[str, int]:
+        result = sync_latest_report_tables(self._data_dir, self._capset)
+        for table in INCREMENTAL_REPORT_TABLES:
+            if table in result:
+                self._record_sync(table)
+        return result
+
     def trigger(self, table: str | None = None) -> dict[str, int]:
         """触发一次同步(非阻塞,立即返回)。
 
@@ -526,28 +592,10 @@ class FinancialScheduler:
         /status 已能看到 syncing=True,无竞态窗口;同时防止快速重复点击
         启动多个后台线程。后台线程复用 _run_body 执行真正的同步逻辑。
         """
-        if not self._capset or (not self._capset.has(Cap.FINANCIAL) and not _financial_is_custom()):
-            return {"started": False, "reason": "no FINANCIAL capability"}
-        with self._lock:
-            if self._is_syncing:
-                logger.info("financial sync trigger skipped: already running")
-                return {"started": False, "reason": "already running"}
-            # 持锁置位:保证 trigger 返回前 syncing 已为 True
-            self._is_syncing = True
-
-        def _bg() -> None:
-            try:
-                self._run_body(table)
-            except Exception as e:  # noqa: BLE001
-                logger.exception("background financial sync failed: %s", e)
-            finally:
-                with self._lock:
-                    self._is_syncing = False
-
-        t = threading.Thread(target=_bg, name="financial-sync", daemon=True)
-        t.start()
-        logger.info("financial sync triggered in background: table=%s", table or "all")
-        return {"started": True}
+        return self._trigger_background(
+            lambda: self._run_body(table),
+            label=f"table={table or 'all'}",
+        )
 
     @property
     def is_syncing(self) -> bool:

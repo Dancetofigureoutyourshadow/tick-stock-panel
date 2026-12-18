@@ -5,6 +5,7 @@
   盘前 HH:MM — 风向标名单推送 (时间由偏好决定, 默认 09:25)
   15:35 盘后 — 日K同步 + 增量除权因子 + enriched 计算 + 刷新视图
   (默认 15:35: 盘后固定价 15:30 终止 + 供应商日线定稿缓冲, 见 preferences)
+  16:00 盘后 — 四张财务报告表最新期增量同步 (仅交易日日K已落盘时触发)
 
 盘后同步策略:
   日 K: QuoteService 交易时段已实时落盘 → 有数据时跳过 batch,首次拉 1 年区间
@@ -1212,6 +1213,7 @@ def _scheduled_pipeline_task(pipeline_fn) -> None:
 
 REVIEW_JOB_ID = "scheduled_review"
 AUCTION_PUSH_JOB_ID = "auction_benchmark_push"
+FINANCIAL_SYNC_JOB_ID = "financial_sync_after_close"
 
 
 async def _run_scheduled_review(repo) -> None:
@@ -1515,11 +1517,50 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
     )
 
 
+def _run_scheduled_financial_sync() -> dict:
+    """交易日盘后同步四张报告表最新期；不做股本整表替换，不阻塞盘后管道。"""
+    day = cn_today()
+    partition = settings.data_dir / "kline_daily" / f"date={day.isoformat()}"
+    if not partition.exists():
+        logger.info("scheduled financial sync skipped: 非交易日或当日日K未落盘 date=%s", day)
+        return {"started": False, "reason": "not_trading_day"}
+    try:
+        from app.services.financial_sync import financial_scheduler
+
+        result = financial_scheduler.trigger_incremental()
+    except Exception:
+        # 财务同步失败不得影响行情管道与其他盘后任务。
+        logger.exception("scheduled financial sync trigger failed")
+        return {"started": False, "reason": "error"}
+    if result.get("started"):
+        logger.info("scheduled financial sync triggered")
+    else:
+        logger.info("scheduled financial sync skipped: %s", result.get("reason", "unknown"))
+    return result
+
+
+def _register_financial_sync_job(scheduler) -> None:
+    """注册交易日盘后财务增量同步任务。"""
+    scheduler.add_job(
+        _run_scheduled_financial_sync,
+        trigger=CronTrigger(
+            day_of_week="mon-fri",
+            hour=16,
+            minute=0,
+            timezone="Asia/Shanghai",
+        ),
+        id=FINANCIAL_SYNC_JOB_ID,
+        misfire_grace_time=3600,
+        replace_existing=True,
+    )
+
+
 def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOScheduler:
     """启动调度器。
 
     工作日 09:10 — 同步个股维表
     工作日 HH:MM — 盘后管道（时间由用户偏好决定，默认 15:35）
+    工作日 16:00 — 四张财务报告表最新期增量同步
     """
     from app.services import preferences
     sched = preferences.get_pipeline_schedule()
@@ -1658,6 +1699,8 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         misfire_grace_time=3600,
         replace_existing=True,
     )
+
+    _register_financial_sync_job(scheduler)
 
     # 定时复盘 (AI 大盘复盘报告): 工作日到点自动生成并归档。
     # 默认关闭 —— 仅当用户在复盘页开启时才注册 job。

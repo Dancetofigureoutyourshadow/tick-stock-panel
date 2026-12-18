@@ -1,0 +1,27 @@
+name: dual_minute
+version: 0.1.2
+plugin_api_version: 1
+display_name: ELTDX + 腾讯分钟行情
+runtime: none
+entry: provider:Provider
+check: provider:availability
+datasets: [minute]
+requires_app: '>=0.3.37,<0.6'
+requires_python: '>=3.11'
+platforms: [any]
+requires:
+  - 'httpx>=0.27'
+  - 'polars>=1.44,<1.45'
+description: |
+  ## 双源 1 分钟行情
+  将股票和 ETF 按标的稳定分流到 ELTDX 与腾讯两个分钟源，指数固定走腾讯，
+  北交所固定走 ELTDX。两路各自最多 5 个 worker，每个来源最多 5 个在途请求，合计最多 10 个；
+  每个来源使用容量为 1、速率为 5 req/s 的令牌桶。
+
+  腾讯接口每次 HTTP 429 均等待 10 秒后重试；再次限流继续等待 10 秒，不因固定次数耗尽而取消任务。
+  ELTDX 原生接口若返回可识别的限流错误也使用相同等待策略。ELTDX 未安装时自动降级为腾讯源。
+usage_notes:
+  - '仅提供 1m；5m/15m/30m/60m 由面板本地聚合。'
+  - '两路按标的分流，不合并同一标的的请求；每源最多 5 个并发请求，两源合计最多 10 个；指数不走 ELTDX，北交所不走腾讯。'
+  - '腾讯历史深度约 22 个交易日；ELTDX 实际历史深度以通达信主站返回为准。'
+  - '分钟数据仍由宿主负责正式落盘、断点和完整性判定。'

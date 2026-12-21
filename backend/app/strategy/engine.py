@@ -947,6 +947,7 @@ class StrategyEngine:
                 panel,
                 field_columns=field_columns,
                 build_count=previous_builds + 1,
+                data_dir=self._data_dir or self._user_data_dir(),
             )
             self._realtime_matrices[cache_key] = _RealtimeMatrixEntry(
                 fingerprint=fingerprint,
@@ -1453,7 +1454,11 @@ class StrategyEngine:
                 return cached_matrix
 
         matrix_t0 = time.perf_counter()
-        matrix = build_market_data_matrix(history, field_columns=field_columns)
+        matrix = build_market_data_matrix(
+            history,
+            field_columns=field_columns,
+            data_dir=self._data_dir or self._user_data_dir(),
+        )
         logger.info(
             "run_all: shared matrix built in %.0fms (fields=%d)",
             (time.perf_counter() - matrix_t0) * 1000,
@@ -1544,6 +1549,7 @@ class StrategyEngine:
             market = build_market_data_matrix(
                 source_panel,
                 field_columns=self._matrix_field_columns(strategy, overrides, params),
+                data_dir=self._data_dir or self._user_data_dir(),
             )
 
         if source_panel is None or source_panel.is_empty():

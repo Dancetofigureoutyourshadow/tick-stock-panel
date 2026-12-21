@@ -110,10 +110,11 @@ from app.price_limits import (
 from app.risk_warning import STATUS_COLUMNS, get_st_history, history_signature, matrix_st_status
 
 # Price-limit rules are baked into the mmap fields and lock arrays.
-_DIRECT_MATRIX_LOADER_VERSION = 8
+_DIRECT_MATRIX_LOADER_VERSION = 9
 _MATRIX_AXIS_INDEX_VERSION = 1
 _ARROW_BATCH_SIZE = 131_072
 _MATRIX_DISK_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+_V4_LISTING_AGE_FIELD = "v4_listing_age"
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +199,108 @@ def _with_market_status(market, data_dir, *, non_stock=False, price_limits=False
     })
 
 
+def _split_matrix_derived_fields(
+    field_columns: set[str] | frozenset[str],
+) -> tuple[frozenset[str], frozenset[str], bool]:
+    names = {str(name) for name in field_columns}
+    ext_fields = frozenset(name for name in names if name.startswith("ext_"))
+    listing_age = _V4_LISTING_AGE_FIELD in names
+    derived = set(ext_fields)
+    if listing_age:
+        derived.add(_V4_LISTING_AGE_FIELD)
+    return frozenset(names - derived), ext_fields, listing_age
+
+
+def _load_matrix_instruments(data_dir: Path | None) -> pl.DataFrame | None:
+    if data_dir is None:
+        return None
+    path = Path(data_dir) / "instruments" / "instruments.parquet"
+    if not path.is_file():
+        return None
+    return pl.read_parquet(path)
+
+
+def _v4_listing_age_matrix(
+    market: MarketDataMatrix,
+    instruments: pl.DataFrame | None,
+    data_dir: Path | None,
+) -> np.ndarray:
+    from app.repository.storage import enriched_partition_dates
+
+    if data_dir is None:
+        raise ValueError("v4_listing_age requires data_dir")
+    if instruments is None or not {"symbol", "listing_date"} <= set(instruments.columns):
+        raise ValueError("v4_listing_age requires dated listing metadata")
+    days: list[date] = []
+    for label in market.timestamp_labels:
+        try:
+            days.append(date.fromisoformat(str(label)[:10]))
+        except ValueError as exc:
+            raise ValueError("v4_listing_age requires valid daily session labels") from exc
+    if not days or any(left >= right for left, right in zip(days, days[1:])):
+        raise ValueError("v4_listing_age requires unique chronological daily sessions")
+    calendar = np.asarray(
+        enriched_partition_dates(Path(data_dir), "stock", end=days[-1]),
+        dtype="datetime64[D]",
+    )
+    if calendar.size == 0:
+        raise ValueError("v4_listing_age requires a non-empty local stock calendar")
+    sessions = np.asarray(days, dtype="datetime64[D]")
+    day_ids = np.searchsorted(calendar, sessions)
+    if np.any(day_ids >= calendar.size) or not np.array_equal(calendar[day_ids], sessions):
+        raise ValueError("market sessions are missing from the local stock calendar")
+
+    listings_by_symbol: dict[str, date] = {}
+    for symbol, value in instruments.select("symbol", "listing_date").iter_rows():
+        symbol = str(symbol)
+        listing = parse_listing_date(value)
+        if listing is None:
+            continue
+        previous = listings_by_symbol.get(symbol)
+        if previous is not None and previous != listing:
+            raise ValueError(f"conflicting listing dates for {symbol}")
+        listings_by_symbol[symbol] = listing
+
+    listings = np.array(
+        [listings_by_symbol.get(symbol, np.datetime64("NaT")) for symbol in market.symbols],
+        dtype="datetime64[D]",
+    )
+    listing_ids = np.searchsorted(calendar, listings)
+    age = day_ids.astype(np.int32)[:, None] - listing_ids.astype(np.int32)[None, :]
+    np.maximum(age, -1, out=age)
+    missing = np.isnat(listings)
+    if missing.any():
+        age[:, missing] = -1
+    values = age.astype(np.float32)
+    values.flags.writeable = False
+    return values
+
+
+def _attach_matrix_derived_fields(
+    market: MarketDataMatrix,
+    *,
+    data_dir: Path | None,
+    instruments: pl.DataFrame | None,
+    ext_fields: frozenset[str],
+    listing_age: bool,
+) -> MarketDataMatrix:
+    if not ext_fields and not listing_age:
+        return market
+    if listing_age:
+        if instruments is None:
+            instruments = _load_matrix_instruments(data_dir)
+        age = _v4_listing_age_matrix(market, instruments, data_dir)
+        market = replace(
+            market,
+            fields=MappingProxyType({**market.fields, _V4_LISTING_AGE_FIELD: age}),
+        )
+    if ext_fields:
+        from app.factors.ext_factors import attach_matrix_ext_fields
+
+        market = attach_matrix_ext_fields(market, data_dir, ext_fields)
+    return market
+
+
 def build_market_data_matrix(
     panel: pl.DataFrame,
     *,
@@ -205,13 +308,25 @@ def build_market_data_matrix(
     data_dir: Path | None = None,
 ) -> MarketDataMatrix:
     wanted = set(field_columns or ())
-    if "raw_close" in wanted and {LEGACY_PRICE_SCALE, REPLAY_SCALE}.intersection(panel.columns):
+    storage_fields, ext_fields, listing_age = _split_matrix_derived_fields(wanted)
+    if "raw_close" in storage_fields and {LEGACY_PRICE_SCALE, REPLAY_SCALE}.intersection(panel.columns):
         if "raw_close" not in panel.columns or not panel["raw_close"].dtype.is_numeric():
             raise ValueError("复权回测缺少 raw_close，不能用复权 close 代替原始价格")
-    market = _matrix.build_market_data_matrix(panel, field_columns=wanted - {"price_limit_pct", *STATUS_COLUMNS})
-    return _with_market_status(
-        market, data_dir, price_limits="price_limit_pct" in wanted,
+    market = _matrix.build_market_data_matrix(
+        panel,
+        field_columns=storage_fields - {"price_limit_pct", *STATUS_COLUMNS},
+    )
+    market = _with_market_status(
+        market, data_dir, price_limits="price_limit_pct" in storage_fields,
         non_stock="asset_type" in panel.columns and (panel["asset_type"] != "stock").all(),
+    )
+    instruments = _load_matrix_instruments(data_dir) if listing_age else None
+    return _attach_matrix_derived_fields(
+        market,
+        data_dir=data_dir,
+        instruments=instruments,
+        ext_fields=ext_fields,
+        listing_age=listing_age,
     )
 
 
@@ -243,9 +358,17 @@ def load_market_data_matrix_from_daily_panel(
     """Build with the same daily scanner, field projection and limit masks as Parquet."""
     dataset = pads.dataset(panel.to_arrow())
     _validate_matrix_dataset_schema(dataset)
-    return _build_market_data_matrix_from_dataset(
-        dataset, start, end, _normalize_matrix_cache_fields(field_columns), None, instruments,
+    storage_fields, ext_fields, listing_age = _split_matrix_derived_fields(field_columns)
+    market = _build_market_data_matrix_from_dataset(
+        dataset, start, end, _normalize_matrix_cache_fields(storage_fields), None, instruments,
         batch_size=_ARROW_BATCH_SIZE, cache_status="none", cancel_event=cancel_event, data_dir=data_dir,
+    )
+    return _attach_matrix_derived_fields(
+        market,
+        data_dir=data_dir,
+        instruments=instruments,
+        ext_fields=ext_fields,
+        listing_age=listing_age,
     )
 
 
@@ -282,16 +405,19 @@ def load_market_data_matrix_from_parquet(
     effective_end = min(end, available_end)
     if effective_start > effective_end:
         raise ValueError("matrix parquet range contains no market data")
-    requested_fields = _normalize_matrix_cache_fields(field_columns)
+    storage_requested, ext_fields, listing_age = _split_matrix_derived_fields(field_columns)
+    requested_fields = _normalize_matrix_cache_fields(storage_requested)
+    if listing_age and instruments is None:
+        instruments = _load_matrix_instruments(root.parent)
     requested_coverage_start = coverage_start or start
     requested_coverage_end = coverage_end or end
     if requested_coverage_start > start or requested_coverage_end < end:
         raise ValueError("matrix cache coverage must include the requested range")
     build_start = max(requested_coverage_start, available_start)
     build_end = min(requested_coverage_end, available_end)
+    cache_storage, _, _ = _split_matrix_derived_fields(cache_field_columns or field_columns)
     build_fields = frozenset(
-        requested_fields
-        | _normalize_matrix_cache_fields(cache_field_columns or field_columns)
+        requested_fields | _normalize_matrix_cache_fields(cache_storage)
     )
     normalized_symbols = _normalize_symbol_request(symbols)
     # Older tables supplied only the latest snapshot. Pin that fallback to
@@ -320,7 +446,7 @@ def load_market_data_matrix_from_parquet(
         raise ValueError("后复权回测源数据缺少 raw_close，请先同步原始日线并重算指标")
 
     if cache_root is None:
-        return _build_market_data_matrix_from_dataset(
+        market = _build_market_data_matrix_from_dataset(
             dataset,
             effective_start,
             effective_end,
@@ -332,6 +458,13 @@ def load_market_data_matrix_from_parquet(
             data_dir=root.parent,
             non_stock=root.name in {"kline_etf_enriched", "kline_index_enriched"},
             cancel_event=cancel_event,
+        )
+        return _attach_matrix_derived_fields(
+            market,
+            data_dir=root.parent,
+            instruments=instruments,
+            ext_fields=ext_fields,
+            listing_age=listing_age,
         )
 
     cache_dir = Path(cache_root)
@@ -361,11 +494,18 @@ def load_market_data_matrix_from_parquet(
         path, status = covering
         try:
             market = _load_market_data_matrix_cache(path, cache_status=status)
-            return _slice_and_project_market_data_matrix(
+            market = _slice_and_project_market_data_matrix(
                 market,
                 effective_start,
                 effective_end,
                 requested_fields,
+            )
+            return _attach_matrix_derived_fields(
+                market,
+                data_dir=root.parent,
+                instruments=instruments,
+                ext_fields=ext_fields,
+                listing_age=listing_age,
             )
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             logger.warning("invalid matrix disk cache %s: %s", path, exc)
@@ -388,11 +528,18 @@ def load_market_data_matrix_from_parquet(
     )
     if (cache_path / "manifest.json").exists():
         market = _load_market_data_matrix_cache(cache_path, cache_status="exact")
-        return _slice_and_project_market_data_matrix(
+        market = _slice_and_project_market_data_matrix(
             market,
             effective_start,
             effective_end,
             requested_fields,
+        )
+        return _attach_matrix_derived_fields(
+            market,
+            data_dir=root.parent,
+            instruments=instruments,
+            ext_fields=ext_fields,
+            listing_age=listing_age,
         )
 
     _build_market_data_matrix_cache_from_dataset(
@@ -420,11 +567,18 @@ def load_market_data_matrix_from_parquet(
         current_source_generation=source_generation,
     )
     market = _load_market_data_matrix_cache(cache_path, cache_status="built")
-    return _slice_and_project_market_data_matrix(
+    market = _slice_and_project_market_data_matrix(
         market,
         effective_start,
         effective_end,
         requested_fields,
+    )
+    return _attach_matrix_derived_fields(
+        market,
+        data_dir=root.parent,
+        instruments=instruments,
+        ext_fields=ext_fields,
+        listing_age=listing_age,
     )
 
 
@@ -1194,7 +1348,16 @@ def _instrument_fingerprint(instruments: pl.DataFrame | None) -> bytes:
         return b"no-instruments"
     columns = [
         name
-        for name in ("symbol", "name", "total_shares", "float_shares", "limit_up", "limit_down", "as_of")
+        for name in (
+            "symbol",
+            "name",
+            "listing_date",
+            "total_shares",
+            "float_shares",
+            "limit_up",
+            "limit_down",
+            "as_of",
+        )
         if name in instruments.columns
     ]
     payload = instruments.select(columns).sort("symbol").to_dicts()
@@ -1973,10 +2136,16 @@ class RealtimeMarketDataMatrix:
         *,
         field_columns: set[str] | frozenset[str],
         build_count: int = 1,
+        data_dir: Path | None = None,
     ) -> None:
         self.field_columns = frozenset(field_columns)
+        self.data_dir = data_dir
         self.market = _writable_market_copy(
-            build_market_data_matrix(panel, field_columns=self.field_columns)
+            build_market_data_matrix(
+                panel,
+                field_columns=self.field_columns,
+                data_dir=self.data_dir,
+            )
         )
         self.generation = 1
         self.build_count = int(build_count)
@@ -1994,6 +2163,7 @@ class RealtimeMarketDataMatrix:
         latest = build_market_data_matrix(
             latest_panel,
             field_columns=self.field_columns,
+            data_dir=self.data_dir,
         )
         target_ids = _live_target_asset_ids(self.market.symbols, latest.symbols)
         latest_timestamp = int(latest.timestamps[0])

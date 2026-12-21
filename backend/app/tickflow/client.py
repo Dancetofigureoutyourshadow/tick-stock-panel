@@ -74,6 +74,23 @@ def get_client() -> TickFlow:
     return _sync_client
 
 
+def get_daily_batch_client() -> TickFlow:
+    """Create an independent TickFlow client with SDK retries disabled.
+
+    Daily batch synchronization owns its retry schedule in the service layer.
+    Keeping this client separate avoids changing the shared ``get_client()``
+    transport while realtime and other callers may be using it concurrently.
+    The caller owns and must close the returned client.
+    """
+    if _should_use_free_server():
+        return TickFlow.free(max_retries=0)
+    return TickFlow(
+        api_key=secrets_store.get_tickflow_key(),
+        base_url=_base_url(),
+        max_retries=0,
+    )
+
+
 def get_minute_client() -> TickFlow:
     """分钟历史每次重试都要经过源内限速，不能沿用共享客户端的自动重试。"""
     global _minute_client

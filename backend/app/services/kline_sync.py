@@ -20,7 +20,9 @@ from datetime import time as clock_time
 from pathlib import Path
 from typing import NamedTuple
 
+import httpx
 import polars as pl
+import tickflow
 
 from app.data_providers.base import AssetType, ProviderRequestError
 from app.data_providers.capability_set import Cap, CapabilitySet
@@ -43,7 +45,7 @@ from app.repository import KlineRepository, replace_with_retry
 from app.repository.minute_mixin import MINUTE_KEYS, merge_minute_rows
 from app.services import minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
-from app.tickflow.client import get_client
+from app.tickflow.client import get_client, get_daily_batch_client
 from app.tickflow.request_guard import (
     SDKCallTimeoutError as SDKCallTimeoutError,
 )
@@ -52,6 +54,27 @@ from app.tickflow.request_guard import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Daily batch retries are owned here rather than by the SDK.  The SDK's default
+# retry policy uses a different backoff and is not visible to this layer, while
+# ``klines.batch`` can otherwise turn failed chunks into an empty mapping.
+_DAILY_BATCH_RETRIES = 3
+_DAILY_BATCH_RETRY_DELAY_S = 10.0
+_DAILY_BATCH_TRANSIENT_ERRORS = (
+    ConnectionError,
+    TimeoutError,
+    tickflow.ConnectionError,
+    tickflow.TimeoutError,
+    tickflow.InternalServerError,
+    tickflow.RateLimitError,
+    SDKCallTimeoutError,
+    httpx.TransportError,
+)
+
+
+def _sleep_before_daily_batch_retry(seconds: float) -> None:
+    """Sleep hook kept separate so retry tests never wait in real time."""
+    time.sleep(seconds)
 
 _single_minute_work = SharedWork("minute.single", max_pending=128, max_entries=512,
                                max_bytes=16 * 1024 * 1024, size_of=lambda frame: frame.estimated_size())
@@ -211,6 +234,84 @@ def _normalize_bare_symbols(
     return out, resolved, skipped
 
 
+def _is_transient_daily_batch_error(exc: Exception) -> bool:
+    """Return whether a single daily HTTP request may safely be retried.
+
+    TickFlow maps ordinary HTTP/transport failures to its own exception classes,
+    but retaining the HTTP status check also handles compatible SDK versions and
+    injected transports.  Empty payloads never reach this helper, so a successful
+    HTTP 200 response with no rows remains an ordinary empty result.
+    """
+    if isinstance(exc, _DAILY_BATCH_TRANSIENT_ERRORS):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    return isinstance(status, int) and (status == 429 or status >= 500)
+
+
+@contextlib.contextmanager
+def _daily_batch_client():
+    """Yield a no-retry client without changing the shared provider client.
+
+    Tests and callers can continue monkeypatching ``get_client`` with a small
+    fake object.  Only a real TickFlow client is replaced by an independently
+    owned no-retry client, which is closed when the batch finishes.
+    """
+    shared = get_client()
+    if not isinstance(shared, tickflow.TickFlow):
+        yield shared
+        return
+    dedicated = get_daily_batch_client()
+    try:
+        yield dedicated
+    finally:
+        dedicated.close()
+
+
+def _daily_batch_request(tf, chunk: list[str], *, start_time: datetime | None,
+                        end_time: datetime | None, count: int | None):
+    """Issue one raw daily batch request; the client has no SDK retries."""
+    def call_once():
+        if start_time and end_time:
+            return tf.klines.batch(
+                chunk, period="1d", adjust="none",
+                start_time=_datetime_to_ms(start_time),
+                end_time=_datetime_to_ms(end_time),
+                count=10000,
+                as_dataframe=False, show_progress=False,
+                # Keep this call as one HTTP request so transport/status
+                # failures remain visible to the retry policy below.
+                batch_size=len(chunk),
+            )
+        return tf.klines.batch(
+            chunk, period="1d", count=count or 250, adjust="none",
+            as_dataframe=False, show_progress=False,
+            batch_size=len(chunk),
+        )
+
+    last_error: Exception | None = None
+    for attempt in range(_DAILY_BATCH_RETRIES + 1):
+        try:
+            return _sdk_call_with_deadline(call_once)
+        except Exception as exc:
+            last_error = exc
+            if not _is_transient_daily_batch_error(exc) or attempt >= _DAILY_BATCH_RETRIES:
+                raise
+            logger.warning(
+                "daily batch request transient failure; retrying in %.0fs "
+                "(attempt %d/%d): %s",
+                _DAILY_BATCH_RETRY_DELAY_S, attempt + 1, _DAILY_BATCH_RETRIES,
+                exc,
+            )
+            _sleep_before_daily_batch_retry(_DAILY_BATCH_RETRY_DELAY_S)
+    # The loop either returns or raises.  Keep a defensive branch for static
+    # analyzers and future changes to the attempt count.
+    assert last_error is not None
+    raise last_error
+
+
 def sync_daily_batch(symbols: list[str],
                      count: int | None = None,
                      batch_size: int | None = None,
@@ -227,7 +328,26 @@ def sync_daily_batch(symbols: list[str],
     failed_out: 可选出参。拉取失败的分块标的会追加进该 list, 供上层判定「部分失败」
                 而非静默当成功(某分块断网 → 这些标的本轮未更新, 保持旧数据)。
     """
-    tf = get_client()
+    with _daily_batch_client() as tf:
+        return _sync_daily_batch_with_client(
+            tf, symbols, count=count, batch_size=batch_size, rpm=rpm,
+            start_time=start_time, end_time=end_time, on_chunk_done=on_chunk_done,
+            failed_out=failed_out,
+        )
+
+
+def _sync_daily_batch_with_client(
+    tf,
+    symbols: list[str],
+    *,
+    count: int | None,
+    batch_size: int | None,
+    rpm: int | None,
+    start_time: datetime | None,
+    end_time: datetime | None,
+    on_chunk_done: Callable[[int, int], None] | None,
+    failed_out: list[str] | None,
+) -> pl.DataFrame:
     out: list[pl.DataFrame] = []
     chunks = chunked(symbols, batch_size)
     failed_syms: list[str] = []
@@ -235,31 +355,17 @@ def sync_daily_batch(symbols: list[str],
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, rpm)
         try:
-            if start_time and end_time:
-                raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
-                    chunk, period="1d", adjust="none",
-                    start_time=_datetime_to_ms(start_time),
-                    end_time=_datetime_to_ms(end_time),
-                    count=10000,
-                    as_dataframe=False, show_progress=False,
-                ))
-            else:
-                raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
-                    chunk, period="1d", count=count or 250, adjust="none",
-                    as_dataframe=False, show_progress=False))
-        except SDKCallTimeoutError as e:
-            logger.warning("batch fetch timed out for %d symbols (chunk %d/%d): %s",
-                           len(chunk), i + 1, len(chunks), e)
-            failed_syms.extend(chunk)
-            if on_chunk_done:
-                # 心跳: 分块失败也推进进度/取消检查点, 防持续超时的同步
-                # 长时间无上报(reap 误判)且协作取消无边界可退出。
-                on_chunk_done(i + 1, len(chunks))
-            continue
+            raw = _daily_batch_request(
+                tf, chunk, start_time=start_time, end_time=end_time, count=count,
+            )
         except Exception as e:  # noqa: BLE001
             logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
                            len(chunk), i + 1, len(chunks), e)
             failed_syms.extend(chunk)
+            if on_chunk_done:
+                # 心跳: 分块失败也推进进度/取消检查点, 防持续失败的同步
+                # 长时间无上报(reap 误判)且协作取消无边界可退出。
+                on_chunk_done(i + 1, len(chunks))
             continue
 
         # False 直转: timestamp(UTC 毫秒) → 北京墙钟 datetime 列,

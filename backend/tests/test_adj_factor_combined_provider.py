@@ -258,6 +258,7 @@ def test_etf_confirmed_empty_advances_coverage_without_tickflow_fallback(
     )
     now = datetime(2026, 12, 18, 16, 0, tzinfo=CN_TZ)
     repo = KlineRepository(DataStore(tmp_path))
+    monkeypatch.setattr(index_sync.etf_adjustment.etf_distributions, "local_price_events", lambda *args: [])
 
     try:
         written, affected = index_sync.sync_etf_adj_factor(

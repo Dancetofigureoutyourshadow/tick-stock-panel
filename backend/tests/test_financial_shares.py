@@ -117,6 +117,44 @@ def test_share_sync_provider_failure_keeps_old_event_table(tmp_path, monkeypatch
     assert pl.read_parquet(path).equals(old)
 
 
+def test_incremental_share_sync_updates_existing_and_backfills_new_symbols(tmp_path, monkeypatch):
+    _write_instruments(tmp_path, ["600000.SH", "000001.SZ"])
+    path = tmp_path / "financials" / "shares" / "part.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "period_end": ["2024-06-30"],
+        "float_shares": [10.0],
+    }).write_parquet(path)
+    calls: list[tuple[list[str], bool]] = []
+
+    def fake_fetch(table, symbols, capset, latest_only=True):
+        assert table == "shares"
+        calls.append((symbols, latest_only))
+        if latest_only:
+            return pl.DataFrame({
+                "symbol": ["600000.SH"],
+                "period_end": ["2024-06-30"],
+                "float_shares": [11.0],
+            })
+        return pl.DataFrame({
+            "symbol": ["000001.SZ", "000001.SZ"],
+            "period_end": ["2023-12-31", "2024-06-30"],
+            "float_shares": [20.0, 21.0],
+        })
+
+    monkeypatch.setattr(financial_sync, "_fetch_table", fake_fetch)
+
+    rows = financial_sync.sync_shares(tmp_path, CapabilitySet())
+
+    # 缺少公告日期的冲突也不能被第二次同步静默覆盖。
+    assert rows == 4
+    assert calls == [(["000001.SZ"], False), (["600000.SH"], True)]
+    stored = pl.read_parquet(path).sort(["symbol", "period_end"])
+    assert stored.filter(pl.col("symbol") == "600000.SH")["float_shares"].sort().to_list() == [10.0, 11.0]
+    assert stored.filter(pl.col("symbol") == "000001.SZ")["float_shares"].to_list() == [20.0, 21.0]
+
+
 def test_custom_financial_provider_receives_shares_contract(monkeypatch):
     received: list[tuple[str, list[str], bool]] = []
 

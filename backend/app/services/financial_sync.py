@@ -10,7 +10,6 @@ import logging
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 
@@ -143,6 +142,9 @@ def _write_table(table: str, df: pl.DataFrame, data_dir: Path) -> int:
     if df.is_empty() or "symbol" not in df.columns:
         return 0
 
+    df = _merge_report_history(df)
+    if df.is_empty():
+        return 0
     # 写入 Parquet (全量覆盖)
     out_dir = data_dir / "financials" / table
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -169,38 +171,19 @@ def _sync_table(
 
 
 def _merge_report_history(*frames: pl.DataFrame) -> pl.DataFrame:
-    """按 (symbol, period_end) 合并各报告期, 同期多行逐列取最新非空值。
-
-    语义(区分"覆盖"与"填空"): 每列独立取 announce_date 最新的非空值 —
-    新同步行有值则覆盖旧值, 新行缺的列(如 fuyao 不提供的字段)由旧行补齐,
-    实现多数据源并集共存。历史报告期不可变, 合并不会引入过期数据。
-    无 announce_date 的帧按输入顺序, 后写优先(与旧行为 keep="last" 一致);
-    公告日为空视为最旧, 不得压过带公告日的行。
-    """
-    valid = [
-        frame
-        for frame in frames
-        if not frame.is_empty() and {"symbol", "period_end"} <= set(frame.columns)
-    ]
-    if not valid:
+    """按整行去重。不同公告及同日不同内容必须可追溯，选版留给读端。"""
+    nonempty = [frame for frame in frames if not frame.is_empty()]
+    if not nonempty:
         return pl.DataFrame()
-    merged = (
-        pl.concat(valid, how="diagonal_relaxed")
-        .filter(pl.col("symbol").is_not_null() & pl.col("period_end").is_not_null())
-    )
-    sort_keys = ["symbol", "period_end"] + (
-        ["announce_date"] if "announce_date" in merged.columns else []
-    )
-    # 公告日为空排在最前: 排到最后会让"公告日未知"的旧行在逐列 last() 时胜出,
-    # 产出 announce_date 是新公告、数值却是旧值的自相矛盾行。symbol/period_end
-    # 已在上面过滤掉空值, 不受该参数影响。
-    merged = merged.sort(sort_keys, nulls_last=False)
-    value_cols = [c for c in merged.columns if c not in ("symbol", "period_end")]
-    return (
-        merged.group_by("symbol", "period_end")
-        .agg([pl.col(c).drop_nulls().last() for c in value_cols])
-        .sort(["symbol", "period_end"])
-    )
+    if any(not {"symbol", "period_end"} <= set(frame.columns) for frame in nonempty):
+        raise ValueError("财务记录缺少标的或报告期，已保留原文件")
+    merged = pl.concat(nonempty, how="diagonal_relaxed")
+    unique = merged.unique(maintain_order=True)
+    logger.info("财务记录 %d 行，去除完全重复 %d 行", merged.height, merged.height - unique.height)
+    keys = ["symbol", "period_end"]
+    if "announce_date" in unique.columns:
+        keys.append("announce_date")
+    return unique.sort(keys, nulls_last=True, maintain_order=True)
 
 
 def _sync_history_table_for_symbols(
@@ -211,12 +194,15 @@ def _sync_history_table_for_symbols(
 ) -> int:
     """历史累积同步: 保留已有各期记录, 仅拉最新期 + 为新标的补全量历史。
 
-    仅用于按 (symbol, period_end) 表示各报告期的四张财务报表。若改为
-    latest_only 全量覆盖, 历史各期会在每次同步时被冲掉, 财务因子将永远
-    只有单期快照, 任何回测都是未来函数。shares 是事件表, 见 _sync_one。
+    报告期数据按期累积，period_end 全空的股本事件表拉取完整历史后替换。
     """
-    existing = get_financial_df(data_dir, table)
-    if existing.is_empty() or not {"symbol", "period_end"} <= set(existing.columns):
+    # 读取损坏不能当作首次同步，否则可能用不完整的远端结果覆盖历史。
+    path = data_dir / "financials" / table / "part.parquet"
+    existing = pl.read_parquet(path, glob=False) if path.is_file() else pl.DataFrame()
+    share_events = table == "shares" and (
+        "period_end" not in existing.columns or existing["period_end"].null_count() == existing.height
+    )
+    if existing.is_empty() or share_events:
         return _sync_table(table, symbols, data_dir, capset, latest_only=False)
 
     existing_symbols = set(existing["symbol"].drop_nulls().to_list())
@@ -228,8 +214,10 @@ def _sync_history_table_for_symbols(
     )
     current_symbols = [symbol for symbol in symbols if symbol in existing_symbols]
     latest = _fetch_table(table, current_symbols, capset, latest_only=True)
-    merged = _merge_report_history(existing, missing_history, latest)
-    return _write_table(table, merged, data_dir)
+    incoming = [frame for frame in (missing_history, latest) if not frame.is_empty()]
+    if any(not {"symbol", "period_end"} <= set(frame.columns) for frame in incoming):
+        raise ValueError("财务记录缺少标的或报告期，已保留原文件")
+    return _write_table(table, pl.concat([existing, *incoming], how="diagonal_relaxed"), data_dir)
 
 
 def _sync_one(
@@ -238,16 +226,7 @@ def _sync_one(
     data_dir: Path,
     capset: CapabilitySet,
 ) -> int:
-    """按表语义选择同步方式。
-
-    shares 是事件表: 主键为 (symbol, change_date, announce_date), provider 的
-    EVENT_SCHEMA 固定 period_end=None, 每次返回全历史事件。因此不能走
-    _merge_report_history (它硬过滤 period_end 非空, 会把事件全部丢掉, 写回 0 行、
-    旧文件原样保留), 必须按 latest_only=False 整表替换。其余四张财务报表是
-    报告期表, 仍按 (symbol, period_end) 历史累积。
-    """
-    if table == "shares":
-        return _sync_table(table, symbols, data_dir, capset, latest_only=False)
+    """按报告期或股本事件语义同步，保留已有历史与失败保护。"""
     return _sync_history_table_for_symbols(table, symbols, data_dir, capset)
 
 
@@ -307,11 +286,7 @@ def sync_cash_flow(data_dir: Path, capset: CapabilitySet) -> int:
 
 
 def sync_shares(data_dir: Path, capset: CapabilitySet) -> int:
-    """同步历史股本事件表 (全量替换)。
-
-    shares 是事件表 (period_end 恒空, 主键 symbol+change_date+announce_date),
-    provider 每次返回全历史事件, 必须整表替换, 不能按报告期合并或增量补拉。
-    """
+    """同步历史股本，兼容报告期记录与 period_end 全空的完整事件表。"""
     symbols = _get_symbols(data_dir)
     return _sync_one("shares", symbols, data_dir, capset)
 

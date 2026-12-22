@@ -461,8 +461,8 @@ def clear_ai_settings() -> dict:
 async def list_sponsor_models() -> dict:
     """代理获取赞助商(RunningHub)的模型列表。
 
-    其网关按 Origin 头过滤: 浏览器跨域请求只会拿到国产模型子集,
-    服务端请求无 Origin 头可取全量, 故由后端代理转发。
+    仅在用户请求时读取。使用不透明来源，避免外发工作台所在内网地址。
+    上游未返回的条目不补查。
 
     /v1/models 除 id 外还携带 pricing (discountRate/分层单价) 与
     context_length; 精简为 items 下发供前端展示折扣徽章与价格,
@@ -471,12 +471,12 @@ async def list_sponsor_models() -> dict:
     import httpx
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with httpx.AsyncClient(timeout=15, headers={"Origin": "null"}) as client:
             res = await client.get("https://llm.runninghub.ai/v1/models")
             res.raise_for_status()
             data = res.json()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"获取模型列表失败: {exc}") from exc
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(status_code=502, detail="获取模型列表失败，请核对服务可用范围") from None
 
     def _amount(pricing: dict, dim: str) -> float | None:
         value = (pricing.get(dim) or {}).get("amount")
@@ -709,6 +709,7 @@ def get_preferences() -> dict:
         "webhook_default_channels": preferences.get_webhook_default_channels(),
         "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
         "stock_preview_daily_bars": preferences.get_stock_preview_daily_bars(),
+        "stock_preview_prefetch": preferences.get_stock_preview_prefetch(),
         "stock_preview_periods": preferences.get_stock_preview_periods(),
         "stock_info_bar_layout": preferences.load().get("stock_info_bar_layout"),
         "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
@@ -1145,6 +1146,7 @@ def update_screener_column_profiles(req: screener_column_profiles.ColumnProfiles
 
 
 class StockPreviewPrefsIn(BaseModel):
+    stock_preview_prefetch: bool | None = Field(default=None, strict=True)
     stock_preview_daily_bars: int | None = Field(
         default=None, strict=True, ge=1, le=STOCK_PREVIEW_DAILY_BARS_MAX
     )
@@ -1153,12 +1155,14 @@ class StockPreviewPrefsIn(BaseModel):
 
 @router.put("/preferences/stock-preview")
 def update_stock_preview_preferences(req: StockPreviewPrefsIn) -> dict:
-    """保存个股详情默认配置（日 K 首屏根数与周期配置）。"""
+    """保存个股详情默认配置（日 K 首屏根数、邻股预加载与周期配置）。"""
     from app.services import preferences
 
     updates: dict = {}
     if req.stock_preview_daily_bars is not None:
         updates["stock_preview_daily_bars"] = req.stock_preview_daily_bars
+    if req.stock_preview_prefetch is not None:
+        updates["stock_preview_prefetch"] = req.stock_preview_prefetch
     with preferences.mutation():
         if req.stock_preview_periods is not None:
             periods = req.stock_preview_periods

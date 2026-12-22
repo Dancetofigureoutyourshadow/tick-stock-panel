@@ -102,6 +102,7 @@ from tivelo_backtest.research.matrix_selection import (
 
 from app.backtest.dynamic_daily import REPLAY_SCALE, current_replay
 from app.backtest.shared_research import HAS_SHARED_RESEARCH
+from app.etf_rules import etf_rules, is_etf_symbol, pin_etf_rules
 from app.price_limits import (
     numpy_limit_price,
     parse_listing_date,
@@ -345,6 +346,7 @@ def slice_market_data_matrix(market: MarketDataMatrix, start: int, stop: int) ->
     return _DatedMarketDataMatrix(**vars(sliced), st_history_signature=getattr(market, "st_history_signature", None))
 
 
+@pin_etf_rules()
 def load_market_data_matrix_from_daily_panel(
     panel: pl.DataFrame,
     start: date,
@@ -372,6 +374,7 @@ def load_market_data_matrix_from_daily_panel(
     )
 
 
+@pin_etf_rules()
 def load_market_data_matrix_from_parquet(
     parquet_root: Path,
     start: date,
@@ -429,6 +432,11 @@ def load_market_data_matrix_from_parquet(
     ):
         instruments = instruments.with_columns(pl.lit(available_end).alias("as_of"))
     instrument_fingerprint = _instrument_fingerprint(instruments).hex() + repr(history_signature(root.parent))
+    if "etf" in root.name or (
+        instruments is not None and "symbol" in instruments.columns
+        and any(is_etf_symbol(str(s)) for s in instruments["symbol"])
+    ):
+        instrument_fingerprint += etf_rules().fingerprint
 
     partitioning = pads.partitioning(
         pa.schema([("date", pa.date32())]),
@@ -1967,6 +1975,8 @@ def _limit_lock_matrices(
     # Allocate only one row of rates; status already occupies the dated matrix.
     rate_row = np.empty((1, shape[1]), dtype=np.float32)
 
+    scales = np.array([1000.0 if is_etf_symbol(s) else 100.0 for s in symbols])
+    tolerance = 0.5 / scales
     previous_close = np.full(shape[1], np.nan, dtype=np.float64)
     previous_raw = np.full(shape[1], np.nan, dtype=np.float64)
     previous_adjustment = np.full(shape[1], np.nan, dtype=np.float64)
@@ -2013,8 +2023,8 @@ def _limit_lock_matrices(
             & (current_raw > 0)
         )
         if valid.any():
-            up_price = numpy_limit_price(reference, limit_pct, up=True)
-            down_price = numpy_limit_price(reference, limit_pct, up=False)
+            up_price = numpy_limit_price(reference, limit_pct, up=True, scale=scales)
+            down_price = numpy_limit_price(reference, limit_pct, up=False, scale=scales)
             ordinal = trading_date.toordinal()
             if ordinal in quoted_days:
                 matches = quoted_dates == ordinal
@@ -2025,10 +2035,10 @@ def _limit_lock_matrices(
                 up_price = np.where(use_up, latest_up, up_price)
                 down_price = np.where(use_down, latest_down, down_price)
             up_locked[time_id, valid] = (
-                np.isfinite(up_price[valid]) & (current_raw[valid] >= up_price[valid] - 0.005)
+                np.isfinite(up_price[valid]) & (current_raw[valid] >= up_price[valid] - tolerance[valid])
             ).astype(np.uint8)
             down_locked[time_id, valid] = (
-                np.isfinite(down_price[valid]) & (current_raw[valid] <= down_price[valid] + 0.005)
+                np.isfinite(down_price[valid]) & (current_raw[valid] <= down_price[valid] + tolerance[valid])
             ).astype(np.uint8)
 
         previous_close[present] = current_close[present]

@@ -149,3 +149,50 @@ def test_snapshot_ext_column_still_joins(tmp_path, _stub_enriched):
     stocks = payload["tiers"][0]["stocks"]
     assert len(stocks) == 1
     assert stocks[0]["concept_snap__concept"] == "人工智能"
+
+
+@pytest.mark.parametrize(
+    ("direction", "consec_col", "status"),
+    [
+        ("up", "consecutive_limit_ups", "limit_up"),
+        ("down", "consecutive_limit_downs", "limit_down"),
+    ],
+)
+@pytest.mark.parametrize("include_signals", [False, True])
+def test_ladder_limit_status_uses_streak_as_source_of_truth(
+    tmp_path, monkeypatch, direction, consec_col, status, include_signals,
+):
+    row = {
+        "symbol": ["600000.SH"],
+        "name": ["示例"],
+        "close": [11.0],
+        "change_pct": [0.1],
+        "consecutive_limit_ups": [2 if direction == "up" else 0],
+        "consecutive_limit_downs": [2 if direction == "down" else 0],
+    }
+    if include_signals:
+        row.update({
+            "signal_limit_up": [False],
+            "signal_limit_down": [False],
+            "signal_broken_limit_up": [False],
+            "signal_limit_down_recovery": [False],
+        })
+    snapshot = pl.DataFrame(row)
+    monkeypatch.setattr(
+        ScreenerService, "_load_enriched_for_date", lambda self, day: snapshot
+    )
+    monkeypatch.setattr(
+        ScreenerService, "load_prior_consecutive", lambda self, day, column: pl.DataFrame()
+    )
+
+    payload = screener_api.limit_ladder(
+        _request(tmp_path, pl.DataFrame()),
+        as_of=_AS_OF,
+        direction=direction,
+        ext_columns=None,
+    )
+
+    assert payload["counts_raw"][direction] == 1
+    stock = payload["tiers"][0]["stocks"][0]
+    assert stock["status"] == status
+    assert stock[consec_col] == 2

@@ -1268,9 +1268,17 @@ def limit_ladder(
     if df.is_empty():
         return {"as_of": str(as_of), "tiers": [], "counts": {"up": 0, "down": 0}}
 
-    # 双方向涨跌停计数(不论当前 direction, 前端始终同时显示)
-    count_up_raw = int(df.filter(pl.col("signal_limit_up").fill_null(False)).height) if "signal_limit_up" in df.columns else 0
-    count_down_raw = int(df.filter(pl.col("signal_limit_down").fill_null(False)).height) if "signal_limit_down" in df.columns else 0
+    # 连板列由原始价格和判定价计算, 是当日是否封板的权威结果。
+    # signal_limit_* 属于可编辑信号定义, 缺失或被改写时不能改变梯队事实。
+    def _limit_count(signal_col: str, consecutive_col: str) -> int:
+        if consecutive_col in df.columns:
+            return int(df.filter(pl.col(consecutive_col).fill_null(0) > 0).height)
+        if signal_col in df.columns:
+            return int(df.filter(pl.col(signal_col).fill_null(False)).height)
+        return 0
+
+    count_up_raw = _limit_count("signal_limit_up", "consecutive_limit_ups")
+    count_down_raw = _limit_count("signal_limit_down", "consecutive_limit_downs")
 
     # 双方向 sealed 修正: 减去各自的假涨停(假涨停已归炸板, 不计入涨停数)
     depth_svc_global = getattr(request.app.state, "depth_service", None)
@@ -1312,10 +1320,15 @@ def limit_ladder(
         df = df.with_columns(pl.lit(0).cast(pl.UInt32).alias("prev_consec"))
 
     # 表达式
-    is_limit = pl.col(sig_col).fill_null(False) if sig_col in df.columns else pl.lit(False)
-    is_broken = pl.col(broken_col).fill_null(False) if broken_col in df.columns else pl.lit(False)
     consec = pl.col(consec_col).fill_null(0) if consec_col in df.columns else pl.lit(0)
+    is_broken = pl.col(broken_col).fill_null(False) if broken_col in df.columns else pl.lit(False)
     prev_c = pl.col("prev_consec").fill_null(0)
+    if consec_col in df.columns:
+        is_limit = consec > 0
+        current_boards = consec
+    else:
+        is_limit = pl.col(sig_col).fill_null(False) if sig_col in df.columns else pl.lit(False)
+        current_boards = prev_c + 1
 
     # 计算 status + boards (结构涨跌停对称, 仅字段与字面量不同)
     is_failed = ~is_limit & ~is_broken & (prev_c > 0)
@@ -1324,7 +1337,7 @@ def limit_ladder(
         .when(is_broken).then(pl.lit(status_broken))
         .when(is_failed).then(pl.lit(status_failed))
         .otherwise(None).alias("status"),
-        pl.when(is_limit).then(consec)
+        pl.when(is_limit).then(current_boards)
         .when(is_broken | is_failed).then(prev_c + 1)
         .otherwise(0).cast(pl.UInt32).alias("boards"),
     ])

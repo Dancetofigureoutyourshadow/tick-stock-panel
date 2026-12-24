@@ -638,6 +638,7 @@ def _hist_provider(monkeypatch, fake: _FakeHistClient, allow_dumps: bool = False
     monkeypatch.setattr(fp, "fuyao_client", type("M", (), {"FuyaoClient": lambda **kw: fake}))
     monkeypatch.setattr(fp, "get_api_key", lambda: "test-key")
     monkeypatch.setattr(fp, "_HIST_INTERVAL_S", 0.0)
+    monkeypatch.setattr(fp, "_sleep_history_retry", lambda _seconds: None)
     monkeypatch.setattr(fp, "_HIST_SMALL_SYMBOL_LIMIT", 0)
     if not allow_dumps:
         # API 路径测试必须与开发机真实 dump 缓存隔离; dump 测试显式传 allow_dumps=True。

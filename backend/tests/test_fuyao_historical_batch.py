@@ -183,6 +183,7 @@ def _provider(monkeypatch, client):
     provider = fp.FuyaoProvider()
     provider._client = client
     monkeypatch.setattr(fp, "_HIST_INTERVAL_S", 0)
+    monkeypatch.setattr(fp, "_sleep_history_retry", lambda _seconds: None)
     return provider
 
 
@@ -244,6 +245,59 @@ def test_batch_missing_groups_or_failure_use_old_endpoint_only_when_needed(monke
     assert df.height == 2
     assert [c[0] for c in client.single_calls] == (["000001.SZ", "600519.SH"] if batch_error else ["600519.SH"])
     assert all(c[3] == "none" for c in client.single_calls)
+
+
+def test_batch_http_429_retries_same_request_before_single_fallback(monkeypatch):
+    class RateLimitedOnceClient(_BatchClient):
+        def __init__(self):
+            super().__init__({"000001.SZ": [_bar()], "600519.SH": [_bar(close=1480.12)]})
+
+        def historical_kline_batch(self, symbols, start_ms, end_ms):
+            self.batch_calls.append((list(symbols), start_ms, end_ms))
+            if len(self.batch_calls) == 1:
+                raise fc.FuyaoError("HTTP 429", status=429, retry_after=7)
+            return {symbol: self.bars[symbol] for symbol in symbols}
+
+        def historical_kline(self, symbol, start_ms, end_ms, adjust="none"):
+            raise AssertionError("a transient batch limit must retry the batch, not fan out")
+
+    client = RateLimitedOnceClient()
+    sleeps: list[float] = []
+    provider = _provider(monkeypatch, client)
+    monkeypatch.setattr(fp, "_sleep_history_retry", sleeps.append)
+    result = provider.get_daily(
+        ["000001.SZ", "600519.SH"], datetime(2026, 11, 6), datetime(2026, 11, 6),
+    )
+
+    assert result.height == 2
+    assert len(client.batch_calls) == 2
+    assert sleeps == [7]
+
+
+def test_single_http_429_retries_missing_group_before_failing_pipeline(monkeypatch):
+    class RateLimitedOnceClient(_BatchClient):
+        def __init__(self):
+            super().__init__({"000001.SZ": [_bar()]}, missing=["000001.SZ"])
+            self.single_attempts = 0
+
+        def historical_kline(self, symbol, start_ms, end_ms, adjust="none"):
+            self.single_calls.append((symbol, start_ms, end_ms, adjust))
+            self.single_attempts += 1
+            if self.single_attempts == 1:
+                raise fc.FuyaoError("HTTP 429", status=429, retry_after=5)
+            return self.bars[symbol]
+
+    client = RateLimitedOnceClient()
+    sleeps: list[float] = []
+    provider = _provider(monkeypatch, client)
+    monkeypatch.setattr(fp, "_sleep_history_retry", sleeps.append)
+    result = provider.get_daily(
+        ["000001.SZ"], datetime(2026, 11, 6), datetime(2026, 11, 6),
+    )
+
+    assert result.height == 1
+    assert client.single_attempts == 2
+    assert sleeps == [5]
 
 
 def test_valid_empty_group_does_not_trigger_fallback(monkeypatch):

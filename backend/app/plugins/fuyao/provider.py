@@ -36,6 +36,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import TypeVar
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -64,6 +65,9 @@ SECRETS_FIELD = "fuyao_api_key"  # UI 配置的 Key 存 secrets.json, 优先级�
 _SH_MS = 28_800_000
 _HIST_MAX_SPAN_MS = 3650 * 86_400_000  # historical 单次窗口上限 10 年, 超出由本层分片
 _HIST_INTERVAL_S = 0.12  # 单标的请求节流(实测 200+ 连发未触发 4001 限频)
+_HIST_RETRY_ATTEMPTS = 3  # 首次请求 + 最多两次瞬时错误重试
+_HIST_RETRY_BACKOFF_S = 1.0
+_HIST_RETRY_MAX_BACKOFF_S = 10.0
 _FINANCIAL_HISTORY_PERIODS = 8  # 财务首装全量历史: 最近 8 期季报(约 2 年)
 _VALUATION_BATCH = 100  # 估值/价格快照端点单次上限 100 只
 # 项目财务表名 → 扶摇报表端点名
@@ -84,6 +88,46 @@ _DAILY_DUMP_COLUMNS = [
     "thscode", "adjusted", "date_ms", "open_price", "high_price", "low_price",
     "close_price", "volume", "turnover",
 ]
+
+_T = TypeVar("_T")
+
+
+def _is_transient_history_error(error: FuyaoError) -> bool:
+    """Only retry transient history failures; permanent batch errors may use singles."""
+    status = error.status
+    return (
+        error.transport
+        or (isinstance(status, int) and (status in (408, 425, 429) or status >= 500))
+        or str(error.code) == "4001"
+    )
+
+
+def _history_retry_delay(error: FuyaoError, retry_index: int) -> float:
+    if error.retry_after is not None:
+        return max(0.0, float(error.retry_after))
+    return min(_HIST_RETRY_BACKOFF_S * (2**retry_index), _HIST_RETRY_MAX_BACKOFF_S)
+
+
+def _sleep_history_retry(seconds: float) -> None:
+    """Separate retry wait so provider tests never wait on a rate-limit window."""
+    time.sleep(seconds)
+
+
+def _request_history_with_retry(request: Callable[[], _T], label: str) -> _T:
+    for attempt in range(_HIST_RETRY_ATTEMPTS):
+        try:
+            return request()
+        except FuyaoError as error:
+            if not _is_transient_history_error(error) or attempt + 1 >= _HIST_RETRY_ATTEMPTS:
+                raise
+            delay = _history_retry_delay(error, attempt)
+            logger.warning(
+                "扶摇%s请求暂时失败, %.1f 秒后重试 (%d/%d): %s",
+                label, delay, attempt + 1, _HIST_RETRY_ATTEMPTS - 1, error,
+            )
+            if delay:
+                _sleep_history_retry(delay)
+    raise AssertionError("unreachable")
 
 
 def get_api_key() -> str:
@@ -722,8 +766,19 @@ class FuyaoProvider:
                 if not batch:
                     continue
                 try:
-                    grouped = client.historical_kline_batch(batch, start, chunk_end)
+                    grouped = _request_history_with_retry(
+                        lambda batch=batch, start=start, chunk_end=chunk_end: client.historical_kline_batch(
+                            batch, start, chunk_end,
+                        ),
+                        "批量历史日K",
+                    )
                 except FuyaoError as err:
+                    if _is_transient_history_error(err):
+                        # A 429/5xx/transport outage must not fan out into more
+                        # requests to the same rate-limited endpoint.
+                        raise ProviderRequestError(
+                            f"扶摇日K批量补查失败 {batch[0]} 等 {len(batch)} 只: {err}"
+                        ) from err
                     logger.warning("扶摇批量日K不可用,回退单标的接口 (%d 只): %s", len(batch), err)
                     grouped = {}
                 time.sleep(_HIST_INTERVAL_S)
@@ -732,7 +787,12 @@ class FuyaoProvider:
                         bars = grouped[symbol]
                     else:
                         try:
-                            bars = client.historical_kline(symbol, start, chunk_end, adjust="none")
+                            bars = _request_history_with_retry(
+                                lambda symbol=symbol, start=start, chunk_end=chunk_end: client.historical_kline(
+                                    symbol, start, chunk_end, adjust="none",
+                                ),
+                                f"单标的历史日K {symbol}",
+                            )
                         except FuyaoError as err:
                             if isinstance(err, FuyaoUnknownSymbolError) and err.symbol == symbol:
                                 unknown_symbols.add(symbol)

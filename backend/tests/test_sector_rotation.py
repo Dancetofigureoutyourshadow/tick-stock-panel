@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -234,6 +235,29 @@ def test_no_minute_partition_gives_no_data(repo, tmp_path):
     result = sector_rotation.build_sector_rotation(repo, kind="concept")
     assert result["status"] == "no_data"
     assert result["reason"] == "minute_missing"
+
+
+def test_partial_minute_manifest_fails_closed(repo):
+    manifest = repo.store.data_dir / "kline_minute" / f"date={DAY}" / "minute-coverage.json"
+    manifest.write_text(json.dumps({
+        "result": {
+            "level": "partial",
+            "symbols": 5578,
+            "complete_symbols": 6,
+            "expected_symbols": 5573,
+        },
+    }))
+
+    result = sector_rotation.build_sector_rotation(repo, kind="concept")
+
+    assert result["status"] == "no_data"
+    assert result["reason"] == "minute_partial"
+    assert result["coverage"] == {
+        "level": "partial",
+        "symbols": 5578,
+        "complete_symbols": 6,
+        "expected_symbols": 5573,
+    }
 
 
 def test_no_member_map_gives_no_data(repo):

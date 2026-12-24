@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from pathlib import Path
@@ -104,6 +105,17 @@ def _latest_minute_partition(minute_dir: Path) -> str | None:
         if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").is_file()
     )
     return parts[-1] if parts else None
+
+
+def _minute_coverage(minute_dir: Path, target: str) -> dict[str, Any] | None:
+    """Read the persisted coverage audit for a minute partition, if available."""
+    manifest = minute_dir / f"date={target}" / "minute-coverage.json"
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError, TypeError):
+        return None
+    result = payload.get("result")
+    return result if isinstance(result, dict) else None
 
 
 def _prev_daily_close(data_dir: Path, target_date: str) -> pl.DataFrame | None:
@@ -432,6 +444,23 @@ def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, 
                 target = day.isoformat()
     if not target:
         return {"status": "no_data", "reason": "minute_missing", "kind": kind}
+
+    coverage = _minute_coverage(minute_dir, target)
+    if coverage is not None and coverage.get("level") != "full":
+        # A partial partition can contain a complete-looking tail after a late
+        # repair round. It must not be used to draw an all-day rotation curve.
+        return {
+            "status": "no_data",
+            "reason": "minute_partial",
+            "date": target,
+            "kind": kind,
+            "coverage": {
+                "level": coverage.get("level"),
+                "symbols": coverage.get("symbols"),
+                "complete_symbols": coverage.get("complete_symbols"),
+                "expected_symbols": coverage.get("expected_symbols"),
+            },
+        }
 
     map_df, member_count = _load_concept_map_df(repo, kind)
     if map_df.is_empty() or member_count == 0:

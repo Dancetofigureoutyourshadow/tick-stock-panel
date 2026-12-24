@@ -2873,6 +2873,12 @@ export interface SectorRotationSector {
 export interface SectorRotation {
   status: 'ok' | 'no_data' | 'empty'
   reason?: string
+  coverage?: {
+    level?: string
+    symbols?: number
+    complete_symbols?: number
+    expected_symbols?: number | null
+  }
   date?: string
   kind?: 'concept' | 'industry'
   basis?: string

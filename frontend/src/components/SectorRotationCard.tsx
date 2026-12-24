@@ -310,6 +310,7 @@ const NO_DATA_HINTS: Record<string, string> = {
   minute_missing: '尚无全市场分钟数据 — 需开启全量分钟落盘 (数据源设置 → 全量分钟路由)',
   minute_schema: '分钟数据分区读取失败, 请检查数据目录',
   minute_empty: '当日分钟数据为空',
+  minute_partial: '当日全市场分钟数据不完整 — 请先补齐分钟分区后再查看板块轮动',
   members_missing: '板块成分数据缺失 — 请先在数据页获取概念/行业分类扩展数据',
   no_member_bars: '当日分钟数据中没有板块成分股的行情',
 }

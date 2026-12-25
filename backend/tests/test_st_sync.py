@@ -1,4 +1,5 @@
 """ST publication uses plugin history for every selected security."""
+from datetime import date
 from types import SimpleNamespace
 
 import polars as pl
@@ -36,6 +37,21 @@ def test_empty_response_does_not_invent_ordinary_state(tmp_path, monkeypatch):
     result = st_sync.sync_st_history(tmp_path)
     assert result["events_total"] == 0
     assert not (tmp_path / "financials/st_name_changes/part.parquet").exists()
+    assert not st_sync._read_state(tmp_path).get("through_date")
+
+
+def test_first_history_sync_keeps_opening_events_after_partial_request(tmp_path, monkeypatch):
+    events = pl.DataFrame([
+        ("600001.SH", "2018-01-02", "2017-12-29", "原名", False, "fake"),
+        ("600001.SH", "2025-06-03", "2025-06-02", "ST原名", True, "fake"),
+    ], schema=st_sync.SCHEMA, orient="row")
+    source(monkeypatch, tmp_path, lambda *args, **kwargs: events)
+    st_sync.sync_st_history(tmp_path, start_date=date(2025, 6, 3), end_date=date(2025, 6, 3))
+    assert not st_sync._read_state(tmp_path).get("through_date")
+    result = st_sync.sync_st_history(tmp_path, end_date=date(2025, 6, 4))
+    assert result["incremental"] is False
+    assert result["events_total"] == 2
+    assert st_sync._read_state(tmp_path)["through_date"] == "2025-06-04"
 
 
 def test_failure_preserves_table_and_success_watermark(tmp_path, monkeypatch):

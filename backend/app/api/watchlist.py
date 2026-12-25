@@ -15,12 +15,13 @@ from pydantic import BaseModel, Field
 from app.db_safe import quote_ident
 from app.market_time import CN_TZ, cn_today
 from app.price_limits import (
+    MAIN_BOARD_ST_LIMIT_CHANGE_DATE,
     daily_candle_events,
-    polars_is_risk_warning_name,
     polars_limit_price,
     polars_price_limit_pct,
     polars_tick_scale,
 )
+from app.risk_warning import attach_repo_st_status
 from app.services import watchlist
 from app.services.watchlist_csv import import_watchlist_codes, import_watchlist_csv
 from app.services.watchlist_ocr import import_watchlist_image
@@ -642,15 +643,16 @@ def watchlist_enriched(
             as_of_date = date.fromisoformat(str(as_of)[:10])
         except ValueError:
             as_of_date = None
-    if {"symbol", "prev_close", "name", "asset_type"}.issubset(df.columns) and as_of_date is not None:
+    if {"symbol", "prev_close", "asset_type"}.issubset(df.columns):
         quote_date = pl.col("date").cast(pl.Date, strict=False) if "date" in df.columns else pl.lit(None)
         fallback = pl.when(pl.col("asset_type") == "etf").then(pl.lit(etf_date)).otherwise(pl.lit(cache_date))
-        pct = polars_price_limit_pct(
-            pl.col("symbol"),
-            pl.coalesce(quote_date, fallback.cast(pl.Date, strict=False), pl.lit(as_of_date)),
-            polars_is_risk_warning_name(pl.col("name")),
-        )
-        priced = pl.col("asset_type").is_in(["stock", "etf"]) & pl.col("prev_close").is_not_null()
+        trade_day = pl.coalesce(quote_date, fallback.cast(pl.Date, strict=False), pl.lit(as_of_date))
+        status = pl.lit(None, dtype=pl.Boolean)
+        if stock_symbols and df.select((trade_day < MAIN_BOARD_ST_LIMIT_CHANGE_DATE).any()).item():
+            keys = df.select("symbol", trade_day.alias("date"))
+            status = pl.lit(attach_repo_st_status(keys, repo)["is_st"])
+        pct = polars_price_limit_pct(pl.col("symbol"), trade_day, status)
+        priced = trade_day.is_not_null() & pl.col("asset_type").is_in(["stock", "etf"]) & pl.col("prev_close").is_not_null()
         df = df.with_columns(
             pl.when(priced)
             .then(polars_limit_price(pl.col("prev_close"), pct, up=True, scale=polars_tick_scale()))

@@ -25,6 +25,7 @@ import pytest
 
 from app.backtest import dynamic_daily
 from app.backtest.engine import BacktestEngine
+from app.backtest.minute_replay import MinuteSignalReplayer
 from app.backtest.strategy import StrategyBacktestConfig, StrategyBacktestService
 from app.strategy.engine import StrategyEngine
 from tests.st_history_fixtures import write_st_events
@@ -333,6 +334,26 @@ def test_minute_status_uses_replay_date_and_local_history(scenario, tmp_path, mo
     result = service.run(_config(days["t1"], days["t4"]))
     assert not result.error, result.error
     assert [trade["symbol"] for trade in result.trades] == ["600000.SH"]
+
+
+def test_minute_limits_use_effective_and_announcement_dates_not_panel_name(scenario):
+    service, _, _, _ = scenario
+    symbol = "600000.SH"
+    days = [date(2025, 6, number) for number in (3, 4, 5, 6)]
+    panel = _daily_panel(days, [symbol])
+    service.engine.repo.get_st_history = lambda: pl.DataFrame({
+        "symbol": [symbol, symbol], "change_date": [days[0], days[1]],
+        "announce_date": [days[0], days[2]], "name": ["ST旧名", "新名"], "is_st": [True, False],
+    })
+    inputs = MinuteSignalReplayer(service.engine, service.strategy_engine).inputs(
+        service.strategy_engine.get("test_minute_ping"), panel=panel, minute_days=days,
+        params={}, overrides={},
+    )
+    limit_for = inputs["limit_for"]
+    assert limit_for(symbol, days[0], "新名") == 0.05
+    assert limit_for(symbol, days[2], "ST旧名") == 0.10
+    with pytest.raises(ValueError, match="ST"):
+        limit_for(symbol, days[1], "新名")
 
 
 def test_daily_window_strictly_before_trigger_day(scenario):

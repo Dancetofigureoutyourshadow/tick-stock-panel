@@ -376,8 +376,14 @@ def test_watchlist_enriched_limit_prices_legacy_st(monkeypatch):
             ("600519.SH", 1900.0, 1800.0, 123456.0, 1810.0, 1950.0, 1799.0),
         ]),
         enriched_date="2026-07-01",
-        name_map={"600029.SH": "ST 南航", "600519.SH": "贵州茅台"},
+        name_map={"600029.SH": "南航", "600519.SH": "ST 贵州茅台"},
     )
+    repo.get_st_history = lambda: pl.DataFrame({
+        "symbol": ["600029.SH", "600029.SH", "600519.SH"],
+        "change_date": ["2025-06-01", "2026-07-02", "2025-06-01"],
+        "announce_date": ["2025-05-30", "2026-07-01", "2025-05-30"],
+        "name": ["ST 南航", "南航", "贵州茅台"], "is_st": [True, False, False],
+    })
 
     res = wl_api.watchlist_enriched(_make_request(repo), ext_columns=None)
     rows = {r["symbol"]: r for r in res["rows"]}
@@ -385,6 +391,21 @@ def test_watchlist_enriched_limit_prices_legacy_st(monkeypatch):
     assert rows["600029.SH"]["limit_up_price"] == 10.5
     assert rows["600029.SH"]["limit_down_price"] == 9.5
     assert rows["600519.SH"]["limit_up_price"] == 1980.0
+
+
+def test_watchlist_st_unknown_on_stale_quote_before_first_event(monkeypatch):
+    symbol = "600029.SH"
+    monkeypatch.setattr(wl_api.watchlist, "list_symbols", lambda: [{"symbol": symbol}])
+    snapshot = pl.DataFrame({"symbol": [symbol], "date": [date(2026, 7, 1)],
+                             "prev_close": [10.0], "close": [10.5]})
+    repo = _FakeRepo(snapshot, date(2026, 7, 7), name_map={symbol: "ST 新名"})
+    repo.get_st_history = lambda: pl.DataFrame({
+        "symbol": [symbol], "change_date": ["2026-07-02"], "announce_date": ["2026-07-01"],
+        "name": ["ST 新名"], "is_st": [True],
+    })
+    row = wl_api.watchlist_enriched(_make_request(repo), None)["rows"][0]
+    assert row["limit_up_price"] is None and row["limit_down_price"] is None
+    assert row["name"] == "ST 新名"
 
 
 # ===== 加入日期 / 加入后涨跌幅 =====

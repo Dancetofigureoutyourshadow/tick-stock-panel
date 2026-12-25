@@ -1,6 +1,6 @@
 """Incremental publication of point-in-time security-name/ST events.
 
-Automatic requests poll only the successful watermark's incremental window.
+Automatic requests bootstrap history before polling a successful watermark.
 Previously published histories and announced future changes are preserved.
 Empty results do not prove that a security has never been ST.
 """
@@ -26,6 +26,7 @@ SCHEMA = {"symbol": pl.String, "change_date": pl.String, "announce_date": pl.Str
 _guard = threading.Lock()
 _running: set[str] = set()
 _SYMBOL = re.compile(r"(?:6\d{5}\.SH|[03]\d{5}\.SZ|[489]\d{5}\.BJ)\Z")
+_HISTORY_START = date(1990, 1, 1)
 
 
 def _state_path(root: Path) -> Path:
@@ -126,24 +127,27 @@ def sync_st_history(
             raise ValueError(f"ST 历史能力不可用：数据源 {source} 未就绪，请在数据源设置中配置")
         provider = custom.get_provider(source)
         state = _read_state(root)
+        target = root / "financials/st_name_changes/part.parquet"
+        previous = state.get("through_date") if state.get("provider") == source else None
         if current_only:
             if end_date != cn_today() or start_date not in (None, end_date):
                 raise ValueError("ST 当前状态同步仅支持当天，历史日期请使用范围补同步")
             start_date = end_date
         elif start_date is None:
-            previous = state.get("through_date") if state.get("provider") == source else None
-            start_date = min(end_date, date.fromisoformat(previous)) - timedelta(days=7) if previous else end_date
+            if not target.exists():
+                previous = None
+            start_date = min(end_date, date.fromisoformat(previous)) - timedelta(days=7) if previous else _HISTORY_START
+        bootstrap = not current_only and start_date <= _HISTORY_START
         requested = resolve_symbols(root, symbols)
         exchanges = set(getattr(provider, "st_exchanges", ("SH", "SZ", "BJ")))
         supported = [s for s in requested if s.rsplit(".", 1)[1] in exchanges]
         unsupported = sorted(set(requested) - set(supported))
         if not supported:
             raise ValueError("ST 同步股票池为空，或所选数据源不支持这些交易所")
-        target = root / "financials/st_name_changes/part.parquet"
         old = _normalized(pl.read_parquet(target, glob=False)) if target.exists() else pl.DataFrame(schema=SCHEMA)
         queried, unchanged = supported, 0
-        fetch = getattr(provider, "get_st_history_incremental", None)
-        fetch = fetch or provider.get_st_history
+        fetch = getattr(provider, "get_st_history", None) if bootstrap else None
+        fetch = fetch or getattr(provider, "get_st_history_incremental", None) or provider.get_st_history
         incoming = _normalized(fetch(
             queried, start_date.isoformat(), end_date.isoformat(), on_chunk_done=on_chunk_done,
         ), set(queried), end_date) if queried else pl.DataFrame(schema=SCHEMA)
@@ -161,7 +165,7 @@ def sync_st_history(
         result = {
             "provider": source, "start_date": start_date.isoformat(), "end_date": end_date.isoformat(),
             "mode": "current" if current_only else "history",
-            "incremental": True,
+            "incremental": not bootstrap,
             "symbols_checked": len(queried), "symbols_unchanged": unchanged,
             "unsupported_symbols": unsupported,
             "events_received": incoming.height, "events_changed": delta.height,
@@ -174,8 +178,8 @@ def sync_st_history(
         if delta.height:
             atomic_write_parquet(merged, target)
         universe_id = hashlib.sha256("\n".join(supported).encode()).hexdigest()
-        complete = symbols is None and not current_only
-        previous = state.get("through_date") if state.get("provider") == source else None
+        contiguous = bool(previous and start_date <= date.fromisoformat(previous) + timedelta(days=1))
+        complete = symbols is None and not current_only and (contiguous or (bootstrap and not incoming.is_empty()))
         through = max(previous or "", end_date.isoformat()) if complete else previous
         _write_state(root, {
             **journal, "provider": source, "through_date": through,

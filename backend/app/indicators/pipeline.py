@@ -21,7 +21,7 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import date
-from datetime import timedelta as _timedelta
+from itertools import groupby
 from pathlib import Path
 
 import polars as pl
@@ -35,8 +35,7 @@ from app.enriched_generation import (
 from app.market_time import cn_today
 from app.parquet import parquet_glob, scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
 from app.price_limits import (
-    no_limit_window_days,
-    no_limit_window_margin_days,
+    no_limit_window_end,
     parse_listing_date,
     polars_limit_price,
     polars_price_limit_pct,
@@ -692,37 +691,15 @@ def compute_signals(
 
 
 def _attach_no_limit_window(inst_subset: pl.DataFrame) -> pl.DataFrame:
-    """给 instruments 子集附上无涨跌幅窗口列 (单一事实源: app.price_limits)。
-
-    _no_limit_days: 窗口交易日数 (0/null = 不适用, 改革前老股或无上市日)
-    _no_limit_until: 窗口边界日历日 = listing_date + 保守边际 (供 date <= 边界
-                    的向量化比较; 精确交易日序号门控由调用方补足)
-    """
+    """从上市日定位实际交易日窗口，不依赖局部行情是否包含首日。"""
     if inst_subset.is_empty() or "listing_date" not in inst_subset.columns:
         return inst_subset
-    info: list[dict] = []
-    for sym, raw in zip(
-        inst_subset["symbol"].to_list(),
-        inst_subset["listing_date"].to_list(),
-        strict=True,
-    ):
-        listing = parse_listing_date(raw)
-        days = no_limit_window_days(sym, listing)
-        if days > 0 and listing is not None:
-            info.append({
-                "symbol": sym,
-                "_no_limit_days": days,
-                "_no_limit_until": listing + _timedelta(days=no_limit_window_margin_days(sym)),
-            })
-    if not info:
-        return inst_subset
-    return inst_subset.join(
-        pl.DataFrame(
-            info,
-            schema={"symbol": pl.Utf8, "_no_limit_days": pl.Int64, "_no_limit_until": pl.Date},
-        ),
-        on="symbol",
-        how="left",
+    listings = [parse_listing_date(raw) for raw in inst_subset["listing_date"]]
+    ends = [no_limit_window_end(symbol, listing)
+            for symbol, listing in zip(inst_subset["symbol"], listings, strict=True)]
+    return inst_subset.with_columns(
+        pl.Series("_no_limit_from", listings, dtype=pl.Date),
+        pl.Series("_no_limit_until", ends, dtype=pl.Date),
     )
 
 
@@ -890,19 +867,8 @@ def compute_limit_signals(
             & pl.col("limit_up").is_not_null()
             & (pl.col("limit_up") >= _SENTINEL)
         )
-    # listing_date 窗口兜底: 哨兵只在「维表 as_of == 行情日」那一天生效, 窗口内其余
-    # 交易日 (以及 as_of 漂移后的历史重算) 由 listing_date 判定补齐。精确性用
-    # 「symbol 内日期序号 <= 窗口交易日数」门控 — 新股本地日K必从上市首日起;
-    # 序号不可信的场景 (老股本地历史被裁剪, 首行晚于上市+边际) 不标记, 回退理论价。
-    if "_no_limit_days" in df.columns:
-        _day_rank = pl.col("date").rank("ordinal").over("symbol")
-        _first_date = pl.col("date").min().over("symbol")
-        window_no_limit = (
-            (pl.col("_no_limit_days").fill_null(0) > 0)
-            & (_first_date <= pl.col("_no_limit_until"))
-            & (pl.col("date") <= pl.col("_no_limit_until"))
-            & (_day_rank <= pl.col("_no_limit_days"))
-        )
+    if "_no_limit_until" in df.columns:
+        window_no_limit = pl.col("date").is_between("_no_limit_from", "_no_limit_until")
         no_price_limit = no_price_limit | window_no_limit.fill_null(False)
     df = df.with_columns(
         no_price_limit.fill_null(False).alias("_no_price_limit"),
@@ -989,7 +955,7 @@ def compute_limit_signals(
                "_theoretical_limit_up", "_theoretical_limit_down",
                "_no_price_limit",
                "_grp_up", "_grp_down", "_instrument_as_of",
-               "_no_limit_days", "_no_limit_until",
+               "_no_limit_from", "_no_limit_until",
                "_is_limit_up", "_is_limit_down"]
     if "_is_st" in df.columns:
         cleanup.append("_is_st")
@@ -1719,11 +1685,8 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         if enriched_base.exists():
             enriched_dates = {p.stem.split("=")[1] for p in enriched_base.glob("date=*")}
 
-        # 读新增日期的 daily 数据 (所有标的)
-        new_date_dirs = sorted(
-            p for p in daily_dir.glob("date=*")
-            if p.stem.split("=")[1] not in enriched_dates
-        )
+        daily_dirs = sorted(daily_dir.glob("date=*"))
+        new_date_dirs = [folder for folder in daily_dirs if folder.stem.split("=")[1] not in enriched_dates]
         if not new_date_dirs and not symbols:
             logger.info("增量模式: 无新日期, 无需重算")
             return 0
@@ -1735,42 +1698,19 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         if new_date_dirs:
             # 计算阶段可能持续数分钟且不写分区, 先续一次心跳再开始。
             publication.heartbeat()
-            raw_new = scan_daily_parquet(parquet_glob(new_date_dirs[0], "*.parquet"), cast_options=_cast)
-            for nd in new_date_dirs[1:]:
-                raw_new = pl.concat([raw_new, scan_daily_parquet(parquet_glob(nd, "*.parquet"), cast_options=_cast)], how="diagonal_relaxed")
-            raw_new = raw_new.sort(["symbol", "date"]).collect(streaming=True)
-
-            # 增量模式: 只算新日期, 但指标需要历史窗口
-            # 读已有 enriched 最近 60 天作为历史前缀
-            sym_list = raw_new["symbol"].unique().to_list()
-            hist_df = _load_recent_history(enriched_base, sym_list, days=60)
-
-            # 合并历史 + 新数据
-            if not hist_df.is_empty():
-                # 只取基础行情列做历史前缀
-                hist_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                         "volume", "amount", "raw_close", "raw_high", "raw_low"]
-                             if c in hist_df.columns]
-                raw_full = pl.concat([hist_df.select(hist_cols), raw_new], how="diagonal_relaxed")
-            else:
-                raw_full = raw_new
-
-            enriched_new = _compute_storage_batches(
-                raw_full,
-                factors=factors,
-                instruments=instruments,
-                historical_shares=historical_shares,
-                st_history=st_history,
-            )
-
-            # 只保留新日期的行
-            new_date_set = set()
-            for nd in new_date_dirs:
-                ds = nd.stem.split("=")[1]
-                new_date_set.add(ds)
-            enriched_new = enriched_new.filter(
-                pl.col("date").map_elements(lambda x: x.isoformat(), return_dtype=pl.Utf8).is_in(list(new_date_set))
-            )
+            missing = set(new_date_dirs)
+            previous_dates = sorted(enriched_dates)
+            parts = []
+            for needed, group in groupby(daily_dirs, key=missing.__contains__):
+                if needed:
+                    parts.append(_compute_missing_dates(
+                        daily_dirs, list(group), enriched_base, previous_dates,
+                        factors=factors, instruments=instruments,
+                        historical_shares=historical_shares, st_history=st_history,
+                    ))
+                    publication.heartbeat()
+            enriched_new = pl.concat(parts, how="diagonal_relaxed")
+            del parts
 
             t_new = _t.perf_counter()
             logger.info("增量计算: %d 个新日期, %d 行, 耗时 %.2fs",
@@ -1787,7 +1727,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                     written += date_df.height
                 t_write_new = _t.perf_counter()
                 logger.info("增量写入: %.2fs, %d 行", t_write_new - t_new, written)
-            del raw_new, hist_df, raw_full, enriched_new
+            del enriched_new
 
         # 3. 受除权因子影响的个股: 重算全部已有日期 (累积因子链变了)
         if symbols:
@@ -2042,34 +1982,97 @@ def _load_factors(factor_path: Path) -> pl.DataFrame:
         return pl.DataFrame()
 
 
-def _load_recent_history(enriched_base: Path, symbols: list[str], days: int) -> pl.DataFrame:
-    """从已有 enriched parquet 加载最近 N 天的历史数据(用于增量模式的指标计算窗口)。
+def _streak_seed(
+    base: Path, dates: list[str], symbols: pl.Series, listings: dict[str, date | None],
+) -> pl.DataFrame:
+    """逐股找最近一根有效日线；该行状态不完整时不能跨过它沿用更早的连板。"""
+    fields = ["symbol", "date", "open", "high", "low", "close", "raw_close", "volume", "amount"]
+    streaks = ["consecutive_limit_ups", "consecutive_limit_downs"]
+    pending = set(symbols)
+    parts = []
+    for label in reversed(dates):
+        day = date.fromisoformat(label)
+        pending = {symbol for symbol in pending if (listings.get(symbol) or date.min) <= day}
+        if not pending:
+            break
+        files = list((base / f"date={label}").glob("*.parquet"))
+        if not files:
+            break
+        history = scan_parquet_compat(files, glob=False)
+        if not set(fields + streaks).issubset(history.collect_schema().names()):
+            break
+        rows = history.filter(pl.col("symbol").is_in(list(pending))).select(
+            *fields, pl.col(streaks).cast(pl.UInt32, strict=False),
+        ).collect()
+        active = filter_halt_days(rows)
+        if not active.is_empty():
+            pending.difference_update(active["symbol"])
+            parts.append(active.drop_nulls().filter(pl.col("raw_close") > 0, pl.col("close") > 0))
+    return pl.concat(parts, how="vertical_relaxed") if parts else pl.DataFrame()
 
-    只读基础行情列, 作为指标计算的历史前缀。
-    """
-    from datetime import date, timedelta
-    cutoff = date.today() - timedelta(days=days + 30)  # 多读 30 天余量
 
-    cast_options = pl.ScanCastOptions(integer_cast="allow-float")
-    try:
-        lf = (
-            scan_enriched_parquet(
-                parquet_glob(enriched_base),
-                cast_options=cast_options,
+def _compute_missing_dates(
+    daily_dirs: list[Path], missing: list[Path], enriched_base: Path, previous_dates: list[str], **inputs,
+) -> pl.DataFrame:
+    """优先衔接前序连板；缺少种子时，逐股回溯到断板或本地首个有效交易日。"""
+    from bisect import bisect_left
+
+    targets = [date.fromisoformat(folder.name.split("=")[1]) for folder in missing]
+    start = daily_dirs.index(missing[0])
+    end = start + len(missing)
+    streaks = ("consecutive_limit_ups", "consecutive_limit_downs")
+    instruments = inputs["instruments"]
+    listings = {}
+    if "listing_date" in instruments.columns:
+        listings = {symbol: parse_listing_date(value)
+                    for symbol, value in instruments.select("symbol", "listing_date").iter_rows()}
+    pending = None
+    results = []
+    warmup = 0
+    while True:
+        start = max(0, start - warmup)
+        files = [path for folder in daily_dirs[start:end] for path in folder.glob("*.parquet")]
+        raw = scan_daily_parquet(files, glob=False)
+        if pending is not None:
+            raw = raw.filter(pl.col("symbol").is_in(pending))
+        frame = raw.collect(engine="streaming")
+        first = daily_dirs[start].name.removeprefix("date=")
+        prior = bisect_left(previous_dates, first)
+        seed = pl.DataFrame()
+        if prior and (not start or daily_dirs[start - 1].name == f"date={previous_dates[prior - 1]}"):
+            dates = previous_dates[prior - 1:prior] if start else previous_dates[:prior]
+            seed = _streak_seed(enriched_base, dates, frame["symbol"].unique(), listings)
+            if not seed.is_empty():
+                prefix = seed.select(
+                    "symbol", "date", "volume", "amount",
+                    pl.col("open", "high", "low") * (pl.col("raw_close") / pl.col("close")),
+                    pl.col("raw_close").alias("close"),
+                )
+                frame = pl.concat([prefix, frame], how="diagonal_relaxed")
+        computed = _compute_storage_batches(frame, **inputs)
+        wanted = pl.col("date").is_in(targets)
+        if computed.is_empty() or "consecutive_limit_ups" not in computed.columns:
+            results.append(computed.filter(wanted))
+            break
+        boundary = computed.with_columns((pl.col("date").cum_count().over("symbol") - 1).alias("_prior_rows")).filter(wanted)
+        unresolved = pl.col("_prior_rows") <= pl.max_horizontal(*streaks)
+        if not seed.is_empty():
+            boundary = boundary.join(seed.select("symbol", *streaks), on="symbol", how="left", suffix="_seed")
+            unresolved &= pl.col("consecutive_limit_ups_seed").is_null()
+            boundary = boundary.with_columns(
+                pl.when((pl.col(column) > 0) & (pl.col(column) == pl.col("_prior_rows")))
+                .then(pl.col(column) + pl.col(column + "_seed").fill_null(0))
+                .otherwise(pl.col(column)).alias(column) for column in streaks
             )
-            .filter(
-                (pl.col("symbol").is_in(symbols))
-                & (pl.col("date") >= cutoff)
-            )
-            .sort(["symbol", "date"])
-        )
-        hist_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                 "volume", "amount", "raw_close", "raw_high", "raw_low"]
-                    if c in lf.schema]
-        return lf.select(hist_cols).collect()
-    except Exception as e:  # noqa: BLE001
-        logger.warning("历史数据加载失败: %s", e)
-        return pl.DataFrame()
+        pending = boundary.filter(unresolved)["symbol"].unique().to_list() if start else []
+        if pending and listings:
+            first_day = date.fromisoformat(first)
+            pending = [symbol for symbol in pending if (listings.get(symbol) or date.min) < first_day]
+        results.append(_select_storage_cols(boundary.filter(~pl.col("symbol").is_in(pending))))
+        if not pending:
+            break
+        warmup = max(16, warmup * 2)
+    return pl.concat(results, how="diagonal_relaxed")
 
 
 def compute_enriched_single(daily_for_symbol: pl.DataFrame) -> pl.DataFrame:
@@ -2498,14 +2501,8 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame, *,
     else:
         effective_limit_down = limit_down_price
 
-    # listing_date 窗口兜底: 维表 as_of 过期/未命中时 (哨兵路径失效), 用上市日
-    # + 保守日历边际近似判定无涨跌幅窗口。单日行情无历史序列, 不做序号门控;
-    # 多标 1-2 天的后果 (漏一个涨停标记) 远轻于误判无涨跌幅日为涨停。
     if "_no_limit_until" in df.columns:
-        window_no_limit = (
-            (pl.col("_no_limit_days").fill_null(0) > 0)
-            & (trade_date.cast(pl.Date, strict=False) <= pl.col("_no_limit_until"))
-        )
+        window_no_limit = trade_date.cast(pl.Date, strict=False).is_between("_no_limit_from", "_no_limit_until")
         no_price_limit = no_price_limit | window_no_limit.fill_null(False)
 
     valid_prev_raw = prev_raw.is_not_null() & (prev_raw > 0)
@@ -2560,7 +2557,7 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame, *,
 
     # 清理
     cleanup = ["_limit_pct", "_is_st", "_legacy_is_st", "limit_up", "limit_down", "_instrument_as_of",
-               "_no_limit_days", "_no_limit_until", "listing_date"]
+               "_no_limit_from", "_no_limit_until", "listing_date"]
     for c in df.columns:
         if c.endswith("_inst"):
             cleanup.append(c)

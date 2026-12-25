@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 
 import numpy as np
 import polars as pl
@@ -105,14 +106,6 @@ BJ_OPENING_DATE = date(2021, 11, 15)
 NO_LIMIT_WINDOW_TRADING_DAYS = 5      # 沪深主板/创业板/科创板
 NO_LIMIT_WINDOW_TRADING_DAYS_BJ = 1   # 北交所仅上市首日
 
-# 无交易日历可用时的保守日历天边际: 5 个交易日最坏跨 ~15 个日历天
-# (含国庆中秋连休), 1 个交易日跨 3 天。近似路径宁多标勿漏标 — 窗口外
-# 多标的后果是漏一个涨停标记, 把无涨跌幅日误判成涨停的代价高得多。
-# 精确性由调用方补足: pipeline 盘后路径用「symbol 内日期序号」门控,
-# 实时路径无历史序列, 接受近似 (哨兵值路径仍精确)。
-NO_LIMIT_CALENDAR_MARGIN_DAYS = 15
-NO_LIMIT_CALENDAR_MARGIN_DAYS_BJ = 3
-
 
 def no_limit_window_days(symbol: str, listing_date: date | None) -> int:
     """上市初期无涨跌幅限制的交易日窗口数; 0 = 不适用 (老股/无上市日)。"""
@@ -127,9 +120,28 @@ def no_limit_window_days(symbol: str, listing_date: date | None) -> int:
     return NO_LIMIT_WINDOW_TRADING_DAYS if listing_date >= MAIN_BOARD_REGISTRATION_DATE else 0
 
 
-def no_limit_window_margin_days(symbol: str) -> int:
-    """窗口的日历天安全边际 (北交所 3 天, 其余 15 天)。"""
-    return NO_LIMIT_CALENDAR_MARGIN_DAYS_BJ if symbol.endswith(".BJ") else NO_LIMIT_CALENDAR_MARGIN_DAYS
+@lru_cache(maxsize=4096)
+def _listing_sessions(listing: date, days: int) -> tuple[date, ...]:
+    """上市日为首个交易日；日历未覆盖时不臆测后续交易日。"""
+    from app.services.etf_calendar import HISTORICAL_CLOSURES
+    from app.services.trading_day import announced_weekday_closures
+
+    closures = HISTORICAL_CLOSURES | announced_weekday_closures()
+    covered = {day.year for day in closures}
+    sessions = [listing]
+    day = listing
+    while len(sessions) < days and day < date.max:
+        day += timedelta(days=1)
+        if day.year not in covered:
+            break
+        if day.weekday() < 5 and day not in closures:
+            sessions.append(day)
+    return tuple(sessions)
+
+
+def no_limit_window_end(symbol: str, listing: date | None) -> date | None:
+    days = no_limit_window_days(symbol, listing)
+    return _listing_sessions(listing, days)[-1] if listing is not None and days else None
 
 
 def parse_listing_date(value: object) -> date | None:
@@ -155,16 +167,16 @@ def is_no_limit_day(
 ) -> bool:
     """trade_date 是否落在上市初期无涨跌幅窗口内 (API 层与实时路径共用)。
 
-    day_rank 提供时 (该 symbol 日K按日期升序的序号, 上市首日=1) 精确按
-    交易日数判定; 否则退化为 listing_date + 保守日历天边际的近似。
+    day_rank 必须从上市日算起，不能把局部历史首行当作上市日。
     """
     days = no_limit_window_days(symbol, listing_date)
     if days == 0 or listing_date is None or trade_date < listing_date:
         return False
-    boundary = listing_date + timedelta(days=no_limit_window_margin_days(symbol))
-    if trade_date > boundary:
-        return False
-    return day_rank is None or day_rank <= days
+    if days == 1:
+        return trade_date == listing_date
+    if day_rank is not None:
+        return 1 <= day_rank <= days
+    return trade_date in _listing_sessions(listing_date, days)
 
 
 def polars_price_limit_pct(

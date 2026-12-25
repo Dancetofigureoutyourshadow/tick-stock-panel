@@ -6,6 +6,7 @@ resolve an unknown historical state.
 from __future__ import annotations
 
 import hashlib
+from bisect import bisect_right
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
@@ -125,6 +126,27 @@ def exclude_st_expr(columns, *, include_delisted: bool = True) -> pl.Expr:
 def status_for(repo, symbol: str, day: date) -> bool | None:
     result = attach_repo_st_status(pl.DataFrame({"symbol": [symbol], "date": [day]}), repo)
     return result["is_st"][0]
+
+
+def st_status_lookup(history: pl.DataFrame):
+    """冻结回放期间的事件；只在生效日或公告日重算状态，无需展开全市场逐日矩阵。"""
+    timeline: dict[str, list[tuple[date, bool | None]]] = {}
+    if not history.is_empty() and {"symbol", "change_date", "announce_date"} <= set(history.columns):
+        keys = pl.concat([
+            history.select("symbol", _day(column).alias("date"))
+            for column in ("change_date", "announce_date")
+        ]).drop_nulls().unique().sort("symbol", "date")
+        if not keys.is_empty():
+            rows = attach_st_status(keys, history)
+            for symbol, day, status in rows.select("symbol", "date", "is_st").iter_rows():
+                timeline.setdefault(symbol, []).append((day, status))
+
+    def lookup(symbol: str, day: date) -> bool | None:
+        events = timeline.get(symbol, ())
+        index = bisect_right(events, day, key=lambda event: event[0])
+        return events[index - 1][1] if index else None
+
+    return lookup
 
 
 def repo_st_history(repo) -> pl.DataFrame:

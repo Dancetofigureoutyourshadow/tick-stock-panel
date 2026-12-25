@@ -59,7 +59,6 @@ def test_incremental_batches_preserve_values_and_generation(sample, tmp_path, mo
             out = tmp_path / "kline_daily_enriched" / f"date={frame['date'][0]}" / "part.parquet"
             out.parent.mkdir(parents=True)
             frame.write_parquet(out)
-    monkeypatch.setattr(pipeline, "_load_recent_history", lambda *args, **kwargs: pl.DataFrame())
     original_compute = pipeline.compute_enriched
 
     def bounded_compute(frame, **kwargs):
@@ -90,9 +89,79 @@ def test_failed_compute_batch_publishes_no_partial_new_dates(sample, tmp_path, m
         return original_compute(frame, **kwargs)
 
     monkeypatch.setattr(pipeline, "compute_enriched", fail_second)
-    monkeypatch.setattr(pipeline, "_load_recent_history", lambda *args, **kwargs: pl.DataFrame())
     generation = get_enriched_generation(tmp_path)
     with pytest.raises(RuntimeError, match="batch failed"):
         pipeline.run_pipeline(tmp_path, new_dates_only=True)
     assert not list((tmp_path / "kline_daily_enriched").rglob("*.parquet"))
     assert get_enriched_generation(tmp_path) == generation
+
+
+def test_backfill_long_streaks_across_holiday_and_suspension(tmp_path, monkeypatch):
+    from app.services.etf_sync import trading_dates
+    from tests.st_history_fixtures import write_st_events
+
+    monkeypatch.setattr(pipeline, "_custom_signal_exprs", {})
+    symbols = ["600001.SH", "600002.SH"]
+    write_st_events(tmp_path, dict.fromkeys(symbols, False))
+    (tmp_path / "instruments").mkdir()
+    pl.DataFrame({"symbol": symbols}).write_parquet(tmp_path / "instruments/all.parquet")
+    days = list(trading_dates(date(2024, 6, 1), date(2024, 10, 10)))[-73:]
+    ticks = [1000, 100000]
+    for index, day in enumerate(days):
+        rows = []
+        for side, symbol in enumerate(symbols):
+            if side == 1 and index == 68:
+                continue
+            if index:
+                ticks[side] = (ticks[side] * (110 if side == 0 else 90) + 50) // 100
+            price = ticks[side] / 100
+            rows.append((symbol, day, price, price, price, price, 1000.0, 1000.0 * price))
+        frame = pl.DataFrame(rows, schema=["symbol", "date", "open", "high", "low", "close", "volume", "amount"], orient="row")
+        folder = tmp_path / "kline_daily" / f"date={day}"
+        folder.mkdir(parents=True)
+        frame.write_parquet(folder / "part.parquet")
+    enriched = tmp_path / "kline_daily_enriched"
+    pipeline.run_pipeline(tmp_path, new_dates_only=True)
+    missing = [days[69], days[70], days[72]]
+    for day in missing:
+        (enriched / f"date={day}").rename(tmp_path / f"original-{day}")
+    assert pipeline.run_pipeline(tmp_path, new_dates_only=True) == 6
+    for day in missing:
+        actual = pl.read_parquet(enriched / f"date={day}/part.parquet")
+        assert actual["consecutive_limit_ups"].to_list() == [days.index(day), 0]
+        assert actual["consecutive_limit_downs"].to_list() == [0, days.index(day) - 1]
+
+
+@pytest.mark.parametrize(("close", "suspended", "expected"), [(11.0, False, 70), (10.0, False, 0), (11.0, True, 70)])
+def test_incremental_uses_enriched_seed_when_raw_history_is_trimmed(tmp_path, monkeypatch, close, suspended, expected):
+    monkeypatch.setattr(pipeline, "_custom_signal_exprs", {})
+    symbol = "600001.SH"
+    prior, day = date(2026, 9, 29 if suspended else 30), date(2026, 10, 8)
+    (tmp_path / "instruments").mkdir()
+    pl.DataFrame({"symbol": [symbol]}).write_parquet(tmp_path / "instruments/all.parquet")
+    (tmp_path / "adj_factor").mkdir()
+    pl.DataFrame({"symbol": [symbol], "trade_date": [day], "ex_factor": [2.0]}).write_parquet(
+        tmp_path / "adj_factor/all.parquet",
+    )
+    for folder, trade_day, price in [("kline_daily_enriched", prior, 10.0), ("kline_daily", day, close)]:
+        part = tmp_path / folder / f"date={trade_day}"
+        part.mkdir(parents=True)
+        row = pl.DataFrame({"symbol": [symbol], "date": [trade_day], "volume": [100.0], "amount": [1000.0],
+                            "open": [price], "high": [price], "low": [price], "close": [price]})
+        if trade_day == prior:
+            row = row.with_columns(
+                pl.lit(20.0).alias("raw_close"),
+                pl.lit(69, dtype=pl.Int64).alias("consecutive_limit_ups"),
+                pl.lit(0, dtype=pl.Int64).alias("consecutive_limit_downs"),
+            )
+            if suspended:
+                gap = part.parent / "date=2026-09-30"
+                gap.mkdir()
+                row.with_columns(
+                    pl.lit("600002.SH").alias("symbol"), pl.lit(date(2026, 9, 30)).alias("date"),
+                ).write_parquet(gap / "part.parquet")
+        row.write_parquet(part / "part.parquet")
+    assert pipeline.run_pipeline(tmp_path, new_dates_only=True) == 1
+    output = pl.read_parquet(tmp_path / f"kline_daily_enriched/date={day}/part.parquet")
+    assert output["consecutive_limit_ups"].item() == expected
+    assert output["raw_close"].item() == close

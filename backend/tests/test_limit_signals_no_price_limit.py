@@ -13,10 +13,12 @@ listing_date 判定兜底 (601091.SH 2026-09-18: 昨收 20.8 收 57.77 被误记
 from __future__ import annotations
 
 from datetime import date
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
 
+from app.api.kline import _get_price_limit_info
 from app.indicators import pipeline
 from app.price_limits import (
     BJ_OPENING_DATE,
@@ -231,3 +233,28 @@ def test_realtime_path_listing_date_window_without_sentinel():
 
     for price in LIMIT_PRICES:
         assert realtime[price] is None, price
+
+
+@pytest.mark.parametrize(("symbol", "listing", "up"), [
+    ("920001.BJ", YESTERDAY, 26.0),
+    ("601091.SH", date(2026, 9, 10), 22.0),
+    ("301234.SZ", date(2026, 9, 10), 24.0),
+])
+def test_partial_realtime_and_kline_end_at_same_session(symbol, listing, up):
+    rows = _rows(20.0, open_=up, high=up, low=up, close=up).with_columns(pl.lit(symbol).alias("symbol"))
+    instruments = pl.DataFrame({"symbol": [symbol], "listing_date": [listing]})
+    repo = SimpleNamespace(get_instruments_asset=lambda _asset: instruments)
+    partial = pipeline.compute_limit_signals(rows, instruments)
+    assert partial["no_price_limit"].to_list() == [True, False]
+    for result in (partial.row(-1, named=True), _realtime(rows, instruments)):
+        assert result["limit_up_price"] == pytest.approx(up - 0.005)
+        assert result["consecutive_limit_ups"] == 1
+    assert _get_price_limit_info(repo, symbol, YESTERDAY, "stock", None)["no_limit"]
+    assert not _get_price_limit_info(repo, symbol, TODAY, "stock", None)["no_limit"]
+
+
+def test_window_counts_exchange_sessions_over_national_day():
+    listing = date(2025, 9, 29)
+    assert not is_no_limit_day("601091.SH", listing, date(2025, 9, 26))
+    assert is_no_limit_day("601091.SH", listing, date(2025, 10, 13))
+    assert not is_no_limit_day("601091.SH", listing, date(2025, 10, 14))

@@ -33,7 +33,8 @@ from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
 from app.backtest.dynamic_daily import current_replay
 from app.backtest.minute_limit import next_minute_limit
 from app.backtest.price_basis import BacktestPriceBasis
-from app.price_limits import is_risk_warning_name, price_limit_pct
+from app.price_limits import price_limit_pct
+from app.risk_warning import repo_st_history, st_status_lookup
 from app.services.minute_adjust import ADJUSTED_COLS
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 
@@ -196,6 +197,13 @@ class MinuteSignalReplayer:
             repo.get_minute_for_backtest if dynamic or price_basis == "hfq"
             else getattr(repo, "get_persisted_minute_by_dates", None) or repo.get_minute_by_dates
         )
+        status = st_status_lookup(repo_st_history(repo)) if asset_type == "stock" else None
+
+        def limit_for(symbol, day, name):
+            pct = price_limit_pct(symbol, day, is_risk_warning=status(symbol, day) if status else False)
+            if pct is None and asset_type == "stock":
+                raise ValueError(f"{symbol} {day} 缺少已公告的 ST 历史状态，无法核验涨跌停价")
+            return pct
 
         def load_day(day):
             if scanner is not None:
@@ -262,9 +270,7 @@ class MinuteSignalReplayer:
             "minute_days": minute_days,
             "load_day": load_day,
             "evaluate_day": evaluate_day,
-            "limit_for": lambda symbol, day, name: price_limit_pct(
-                symbol, day, is_risk_warning=is_risk_warning_name(name),
-            ),
+            "limit_for": limit_for,
             "minute_prices_are_raw": dynamic or scanner is not None,
             "price_view": current_replay() if dynamic else None,
             "resolve_entry": resolver,

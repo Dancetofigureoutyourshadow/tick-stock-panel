@@ -44,6 +44,12 @@ class _Repo:
         self.frames = frames
         self.store = None
 
+    def get_st_history(self):
+        return pl.DataFrame({
+            "symbol": ["000001.SZ"], "name": ["平安"], "is_st": [False],
+            "change_date": [date(2025, 1, 2)], "announce_date": [date(2025, 1, 2)],
+        })
+
     def list_minute_dates(self, start, end, asset_type="stock"):
         return sorted(d for d in self.frames if start <= d <= end)
 

@@ -185,6 +185,29 @@ def list_orders(request: Request, status: str | None = None, account: str = Quer
     return {"orders": orders}
 
 
+@router.get("/orders/pending/by-account")
+def list_pending_orders_by_account(request: Request):
+    """全部账户的待成交订单, 按账户分组供模拟盘记录弹窗展示。"""
+    data_dir = _data_dir(request)
+    groups = []
+    for acc_id in paper.list_account_ids(data_dir):
+        acc = paper.get_account(data_dir, acc_id)
+        if acc is None:
+            continue
+        orders = [
+            order for order in paper.load_orders(data_dir, acc_id)
+            if order.get("status") == "pending"
+        ]
+        orders.sort(key=lambda order: order.get("created_at", ""), reverse=True)
+        groups.append({
+            "account": acc_id,
+            "name": acc.get("name") or acc_id,
+            "status": acc.get("status", "active"),
+            "orders": orders,
+        })
+    return {"groups": groups}
+
+
 @router.get("/fills/by-date")
 def list_fills_by_date(request: Request, date: str = Query(...)):
     """全部账户指定交易日的成交台账, 按账户分组供模拟盘历史弹窗展示。

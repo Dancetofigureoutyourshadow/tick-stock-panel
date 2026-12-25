@@ -39,6 +39,7 @@ vi.mock('@/lib/api', () => ({
           ]
         : [],
     })),
+    paperPendingOrdersByAccount: vi.fn(async () => ({ groups: [] })),
     paperRounds: vi.fn(async (account: string) => ({ rounds: account === 'acc_b' ? [{
       symbol: SYMBOL,
       open_date: '2026-12-08',
@@ -67,6 +68,7 @@ vi.mock('@/components/StockPreviewDialog', () => ({
 
 import { api } from '@/lib/api'
 const fillsByDate = api.paperFillsByDate as unknown as ReturnType<typeof vi.fn>
+const pendingOrdersByAccount = api.paperPendingOrdersByAccount as unknown as ReturnType<typeof vi.fn>
 
 let host: HTMLDivElement
 let root: Root
@@ -79,6 +81,7 @@ beforeEach(() => {
   root = createRoot(host)
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   fillsByDate.mockClear()
+  pendingOrdersByAccount.mockClear()
 })
 
 afterEach(async () => {
@@ -194,4 +197,78 @@ it('所选账户的成交预览不混入其他账户同日同标的买卖', asyn
   expect(JSON.parse(preview.dataset.lines ?? '[]')).toEqual([
     { value: 1490, label: '买入 1,490.000 · 尚未平仓', color: '#12B76E', start: TEST_DATE, end: TEST_DATE },
   ])
+})
+
+it('在同一弹窗按账户展示待成交订单并可跳转账户', async () => {
+  pendingOrdersByAccount.mockResolvedValueOnce({
+    groups: [{
+      account: 'acc_pending',
+      name: '待成交账户',
+      status: 'active',
+      orders: [{
+        id: 'pending-1',
+        symbol: SYMBOL,
+        asset_type: 'stock',
+        side: 'buy',
+        qty: 100,
+        order_type: 'next_open',
+        status: 'pending',
+        ref_price: 1500,
+        postponed: 1,
+        source: 'auto:rule-a',
+        created_at: '2026-12-10T10:18:00+08:00',
+      }],
+    }],
+  })
+  const onSelectAccount = vi.fn()
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <PaperFillsByDateModal onClose={() => {}} onSelectAccount={onSelectAccount} />
+      </QueryClientProvider>,
+    )
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+
+  const pendingTab = [...document.querySelectorAll('button')].find(button => button.textContent === '待成交记录') as HTMLButtonElement
+  await act(async () => pendingTab.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+
+  expect(pendingOrdersByAccount).toHaveBeenCalledTimes(1)
+  expect(host.textContent).toContain('共 1 笔')
+  expect(host.textContent).toContain('待成交账户')
+  expect(host.textContent).toContain(SYMBOL)
+  expect(host.textContent).toContain('贵州茅台')
+  expect(host.textContent).toContain('次日开盘')
+  expect(host.textContent).toContain('排队 1/3')
+  expect(host.textContent).toContain('自动跟单')
+  expect(document.querySelectorAll('section').length).toBe(1)
+
+  const accountButton = [...document.querySelectorAll('button')].find(button => button.textContent === '待成交账户') as HTMLButtonElement
+  await act(async () => accountButton.click())
+  expect(onSelectAccount).toHaveBeenCalledWith('acc_pending')
+})
+
+it('待成交记录加载失败后可重试并显示空状态', async () => {
+  pendingOrdersByAccount
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ groups: [{ account: 'acc_empty', name: '空账户', status: 'active', orders: [] }] })
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <PaperFillsByDateModal onClose={() => {}} onSelectAccount={() => {}} />
+      </QueryClientProvider>,
+    )
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  const pendingTab = [...document.querySelectorAll('button')].find(button => button.textContent === '待成交记录') as HTMLButtonElement
+  await act(async () => pendingTab.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  expect(host.textContent).toContain('待成交记录加载失败')
+
+  const retry = [...document.querySelectorAll('button')].find(button => button.textContent === '重试') as HTMLButtonElement
+  await act(async () => retry.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  expect(host.textContent).toContain('当前没有待成交订单')
+  expect(pendingOrdersByAccount).toHaveBeenCalledTimes(2)
 })

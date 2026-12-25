@@ -17,7 +17,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSPr
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { Banknote, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, ListChecks, PieChart, Plus, RefreshCw, Settings, ShieldAlert, SlidersHorizontal, Snowflake, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
 import { createPortal } from 'react-dom'
-import { api, type PaperCompareRow, type PaperFill, type PaperFillsByDateGroup, type PaperHolding, type PaperOrder, type PaperOverview, type PaperRound } from '@/lib/api'
+import { api, type PaperCompareRow, type PaperFill, type PaperFillsByDateGroup, type PaperHolding, type PaperOrder, type PaperOverview, type PaperPendingOrdersGroup, type PaperRound } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { useQuoteStatus } from '@/lib/useSharedQueries'
@@ -112,6 +112,7 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
   onSelectAccount: (account: string) => void
 }) {
   const qc = useQueryClient()
+  const [activeView, setActiveView] = useState<'fills' | 'pending'>('fills')
   const [date, setDate] = useState(() => cnToday())
   const [previewSelection, setPreviewSelection] = useState<{ account: string; symbol: string; orderId: string | null } | null>(null)
   const q = useQuery({
@@ -119,10 +120,18 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
     queryFn: () => api.paperFillsByDate(date),
     enabled: Boolean(date),
   })
+  const pendingQ = useQuery({
+    queryKey: QK.paperPendingOrdersByAccount,
+    queryFn: () => api.paperPendingOrdersByAccount(),
+    enabled: activeView === 'pending',
+  })
   const data = q.data
   const groups: PaperFillsByDateGroup[] = data?.groups ?? []
   const total = groups.reduce((sum, group) => sum + group.fills.length, 0)
   const fills = groups.flatMap(group => group.fills)
+  const pendingGroups: PaperPendingOrdersGroup[] = pendingQ.data?.groups ?? []
+  const pendingTotal = pendingGroups.reduce((sum, group) => sum + group.orders.length, 0)
+  const pendingOrders = pendingGroups.flatMap(group => group.orders)
   const previewSymbol = previewSelection?.symbol ?? null
   const previewFills = groups.find(group => group.account === previewSelection?.account)?.fills ?? []
   const previewRoundsQ = useQuery({
@@ -134,7 +143,10 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
   const selectedFill = previewFills.find(fill => fill.order_id === previewSelection?.orderId)
     ?? previewFills.find(fill => fill.symbol === previewSymbol)
     ?? null
-  const nameSymbols = Array.from(new Set(fills.map(fill => fill.symbol).filter(Boolean)))
+  const nameSymbols = Array.from(new Set([
+    ...fills.map(fill => fill.symbol),
+    ...pendingOrders.map(order => order.symbol),
+  ].filter(Boolean)))
   const namesQ = useQuery({
     queryKey: QK.instrumentNames(nameSymbols),
     queryFn: () => api.instrumentNames(nameSymbols),
@@ -180,26 +192,50 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
 
   return (
     <Modal onClose={onClose} labelledBy="paper-fills-by-date-title" panelClassName="w-[94vw] max-w-4xl bg-surface border border-border rounded-card shadow-xl">
-      <div className="flex items-center gap-2 border-b border-border px-4 py-3">
+      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
         <History className="h-4 w-4 text-accent" />
-        <h2 id="paper-fills-by-date-title" className="text-sm font-semibold">成交记录</h2>
-        <span className="rounded-full bg-elevated px-2 py-px text-[10px] leading-4 text-muted">共 {total} 笔</span>
-        <div className="ml-auto flex items-center gap-2">
-          <span className="text-[10px] text-muted">交易日</span>
-          <DatePicker value={date} onChange={setDate} max={cnToday()} align="right" />
+        <h2 id="paper-fills-by-date-title" className="text-sm font-semibold">模拟盘记录</h2>
+        <div className="flex items-center rounded-btn border border-border p-0.5">
           <button
-            onClick={() => setDate(cnToday())}
-            className="rounded-btn border border-border px-2 py-1 text-[10px] text-muted hover:border-accent/40 hover:text-accent"
+            type="button"
+            aria-pressed={activeView === 'fills'}
+            onClick={() => { setActiveView('fills'); setPreviewSelection(null) }}
+            className={cn('rounded px-2 py-1 text-[10px] transition-colors', activeView === 'fills' ? 'bg-elevated text-foreground' : 'text-muted hover:text-foreground')}
           >
-            回到当天
+            成交记录
           </button>
           <button
-            onClick={() => q.refetch()}
-            disabled={q.isFetching}
-            className="rounded p-1 text-muted transition-colors hover:bg-elevated hover:text-foreground disabled:opacity-50"
-            title="刷新成交记录"
+            type="button"
+            aria-pressed={activeView === 'pending'}
+            onClick={() => { setActiveView('pending'); setPreviewSelection(null) }}
+            className={cn('rounded px-2 py-1 text-[10px] transition-colors', activeView === 'pending' ? 'bg-elevated text-foreground' : 'text-muted hover:text-foreground')}
           >
-            <RefreshCw className={cn('h-3.5 w-3.5', q.isFetching && 'animate-spin')} />
+            待成交记录
+          </button>
+        </div>
+        <span className="rounded-full bg-elevated px-2 py-px text-[10px] leading-4 text-muted">
+          共 {activeView === 'fills' ? total : pendingTotal} 笔
+        </span>
+        <div className="ml-auto flex items-center gap-2">
+          {activeView === 'fills' && (
+            <>
+              <span className="text-[10px] text-muted">交易日</span>
+              <DatePicker value={date} onChange={setDate} max={cnToday()} align="right" />
+              <button
+                onClick={() => setDate(cnToday())}
+                className="rounded-btn border border-border px-2 py-1 text-[10px] text-muted hover:border-accent/40 hover:text-accent"
+              >
+                回到当天
+              </button>
+            </>
+          )}
+          <button
+            onClick={() => { void (activeView === 'fills' ? q.refetch() : pendingQ.refetch()) }}
+            disabled={activeView === 'fills' ? q.isFetching : pendingQ.isFetching}
+            className="rounded p-1 text-muted transition-colors hover:bg-elevated hover:text-foreground disabled:opacity-50"
+            title={activeView === 'fills' ? '刷新成交记录' : '刷新待成交记录'}
+          >
+            <RefreshCw className={cn('h-3.5 w-3.5', (activeView === 'fills' ? q.isFetching : pendingQ.isFetching) && 'animate-spin')} />
           </button>
         </div>
         <button onClick={onClose} className="rounded p-1 text-muted transition-colors hover:bg-elevated hover:text-foreground" title="关闭">
@@ -207,7 +243,7 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
         </button>
       </div>
       <div className="max-h-[70vh] overflow-y-auto p-4">
-        {q.isLoading ? (
+        {activeView === 'fills' ? (q.isLoading ? (
           <div className="py-10 text-center text-xs text-muted">加载中…</div>
         ) : q.isError ? (
           <div className="py-10 text-center text-xs text-danger">
@@ -259,11 +295,69 @@ export function PaperFillsByDateModal({ onClose, onSelectAccount }: {
               </section>
             ))}
           </div>
+        )) : pendingQ.isLoading ? (
+          <div className="py-10 text-center text-xs text-muted">加载中…</div>
+        ) : pendingQ.isError ? (
+          <div className="py-10 text-center text-xs text-danger">
+            待成交记录加载失败
+            <button onClick={() => pendingQ.refetch()} className="ml-2 rounded-btn border border-border px-2 py-0.5 text-xs text-secondary hover:text-foreground">重试</button>
+          </div>
+        ) : pendingTotal === 0 ? (
+          <div className="py-10 text-center text-xs text-muted">当前没有待成交订单</div>
+        ) : (
+          <div className="space-y-3">
+            {pendingGroups.filter(group => group.orders.length > 0).map(group => (
+              <section key={group.account} className="rounded-card border border-border bg-base/40">
+                <div className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
+                  <button
+                    onClick={() => onSelectAccount(group.account)}
+                    className="min-w-0 truncate text-xs font-medium text-accent hover:underline"
+                    title="展开该账户"
+                  >
+                    {group.name}
+                  </button>
+                  <span className="truncate font-mono text-[10px] text-muted">{group.account}</span>
+                  {group.status === 'frozen' && <span className="rounded-full bg-warning/15 px-1.5 py-px text-[9px] leading-4 text-warning">冻结</span>}
+                  <span className="ml-auto shrink-0 text-[10px] text-muted">{group.orders.length} 笔</span>
+                </div>
+                <div className="divide-y divide-border/40">
+                  {group.orders.map(order => (
+                    <div key={order.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 text-xs">
+                      <span className={cn('w-8 shrink-0 font-medium', order.side === 'buy' ? 'text-bull' : 'text-bear')}>
+                        {order.side === 'buy' ? '买入' : '卖出'}
+                      </span>
+                      <span className="shrink-0 font-mono">{order.symbol}</span>
+                      <span className="w-24 shrink-0 truncate text-secondary">{symbolNames[order.symbol] || '--'}</span>
+                      <span className="w-16 shrink-0 text-right font-mono">{order.qty}</span>
+                      <span className="shrink-0 text-muted">
+                        {order.order_type === 'limit'
+                          ? `限价 ${fmtMoney(order.limit_price)}${order.close_if_unfilled ? ' · 未成交收盘卖出' : ' · 当日有效'}`
+                          : ORDER_TYPE_LABEL[order.order_type]}
+                      </span>
+                      {order.postponed > 0 && (
+                        <span className="shrink-0 rounded-full bg-accent/10 px-1.5 py-px text-[10px] leading-4 text-accent">排队 {order.postponed}/3</span>
+                      )}
+                      <span className="rounded-full bg-accent/10 px-1.5 py-px text-[10px] leading-4 text-accent">待成交</span>
+                      <span className="shrink-0 text-muted" title={order.created_at}>
+                        {order.created_at ? new Date(order.created_at).toLocaleString('zh-CN', { hour12: false }) : '--'}
+                      </span>
+                      <span className="ml-auto shrink-0 text-[10px] text-muted">
+                        {order.source === 'manual' ? '手动' : '自动跟单'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ))}
+          </div>
         )}
       </div>
       <div className="flex justify-end gap-2 border-t border-border px-4 py-3">
         <button
-          onClick={() => { qc.invalidateQueries({ queryKey: QK.paperAll }); void q.refetch() }}
+          onClick={() => {
+            void qc.invalidateQueries({ queryKey: QK.paperAll })
+            void (activeView === 'fills' ? q.refetch() : pendingQ.refetch())
+          }}
           className="rounded-btn border border-border px-3 py-1 text-xs text-secondary hover:text-foreground"
         >
           刷新全部模拟盘数据

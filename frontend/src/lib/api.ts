@@ -1493,6 +1493,14 @@ export interface PaperFillsByDateGroup {
   fills: PaperFill[]
 }
 
+/** 模拟盘全部账户的待成交订单: 按账户分组 (GET /api/paper/orders/pending/by-account) */
+export interface PaperPendingOrdersGroup {
+  account: string
+  name: string
+  status: 'active' | 'frozen'
+  orders: PaperOrder[]
+}
+
 export interface PaperAutoRule {
   id: string
   name: string
@@ -5622,6 +5630,11 @@ export const api = {
   paperFillsByDate: (date: string) =>
     request<{ date: string; groups: PaperFillsByDateGroup[] }>(
       `/api/paper/fills/by-date?date=${encodeURIComponent(date)}`,
+    ),
+
+  paperPendingOrdersByAccount: () =>
+    request<{ groups: PaperPendingOrdersGroup[] }>(
+      '/api/paper/orders/pending/by-account',
     ),
 
   paperOrderCancel: (id: string, account?: string) =>

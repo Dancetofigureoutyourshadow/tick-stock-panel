@@ -138,6 +138,43 @@ def test_fills_by_date_grouped_by_account(client: TestClient, tmp_path: Path):
     assert all(not group["fills"] for group in empty["groups"])
 
 
+def test_pending_orders_grouped_by_account_excludes_closed_orders(client: TestClient, tmp_path: Path):
+    """待成交订单按账户分组, 按创建时间倒序, 不返回已撤单。"""
+    assert client.get("/api/paper/orders/pending/by-account").json() == {"groups": []}
+
+    client.post("/api/paper/account", json={"initial_cash": 1000000, "name": "主账户"})
+    client.post("/api/paper/account", json={"initial_cash": 1000000, "account_id": "acc_a", "name": "策略A"})
+    client.post("/api/paper/account", json={"initial_cash": 1000000, "account_id": "acc_empty", "name": "空账户"})
+
+    early = client.post("/api/paper/orders", json={
+        "symbol": "600519.SH", "side": "buy", "qty": 100, "ref_price": 10,
+    }).json()["order"]
+    late = client.post("/api/paper/orders", json={
+        "symbol": "600000.SH", "side": "buy", "qty": 100, "ref_price": 10,
+    }).json()["order"]
+    early["created_at"] = "2026-12-10T09:30:00+08:00"
+    late["created_at"] = "2026-12-10T10:00:00+08:00"
+    paper.save_order(tmp_path, early)
+    paper.save_order(tmp_path, late)
+
+    active = client.post("/api/paper/orders?account=acc_a", json={
+        "symbol": "000002.SZ", "side": "buy", "qty": 100, "ref_price": 10,
+    }).json()["order"]
+    cancelled = client.post("/api/paper/orders?account=acc_a", json={
+        "symbol": "000001.SZ", "side": "buy", "qty": 100, "ref_price": 10,
+    }).json()["order"]
+    assert client.delete(f"/api/paper/orders/{cancelled['id']}?account=acc_a").status_code == 200
+
+    groups = client.get("/api/paper/orders/pending/by-account").json()["groups"]
+    assert {group["account"] for group in groups} == {"default", "acc_a", "acc_empty"}
+    groups_by_account = {group["account"]: group for group in groups}
+    assert [order["id"] for order in groups_by_account["default"]["orders"]] == [late["id"], early["id"]]
+    assert [order["id"] for order in groups_by_account["acc_a"]["orders"]] == [active["id"]]
+    assert groups_by_account["acc_a"]["name"] == "策略A"
+    assert groups_by_account["acc_empty"]["orders"] == []
+    assert all(order["status"] == "pending" for group in groups for order in group["orders"])
+
+
 def test_freeze_blocks_new_orders(client: TestClient):
     client.post("/api/paper/account", json={"initial_cash": 100000})
     assert client.post("/api/paper/freeze?frozen=true").status_code == 200

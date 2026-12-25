@@ -229,13 +229,26 @@ def polars_tick_scale() -> pl.Expr:
 
 
 def polars_limit_price(
-    previous: pl.Expr, limit_pct: pl.Expr, *, up: bool, scale: pl.Expr | int = 100,
+    previous: pl.Expr,
+    limit_pct: pl.Expr,
+    *,
+    up: bool,
+    scale: pl.Expr | int = 100,
+    symbols: pl.Expr | None = None,
 ) -> pl.Expr:
-    """先取整到最小报价单位，再用整数百分比四舍五入。"""
+    """先取整到最小报价单位，再按板块口径计算整数百分比限价。
+
+    沪深及 ETF 使用四舍五入; 北交所按正向向零取整 (涨停向下、跌停向上),
+    与交易所实际限价一致。
+    """
     sign = 1 if up else -1
     numerator = ((1 + sign * limit_pct) * 100).round(0).cast(pl.Int64)
     ticks = (previous.cast(pl.Float64) * scale + 0.5).floor().cast(pl.Int64)
-    return ((ticks * numerator + 50) // 100) / scale
+    bias: pl.Expr | int = 50
+    if symbols is not None:
+        beijing = symbols.cast(pl.String).str.ends_with(".BJ").fill_null(False)
+        bias = pl.when(beijing).then(0 if up else 99).otherwise(50)
+    return ((ticks * numerator + bias) // 100) / scale
 
 
 def numpy_limit_pct_vectors(
@@ -357,6 +370,7 @@ def numpy_limit_price(
     *,
     up: bool,
     scale: np.ndarray | None = None,
+    symbols: Sequence[str] | None = None,
 ) -> np.ndarray:
     """NumPy counterpart of :func:`polars_limit_price`."""
     sign = 1 if up else -1
@@ -365,5 +379,17 @@ def numpy_limit_price(
     finite = np.isfinite(previous) & np.isfinite(limit_pct)
     units = 100.0 if scale is None else scale[finite]
     ticks = np.floor(previous[finite] * units + 0.5).astype(np.int64)
-    result[finite] = ((ticks * numerator[finite] + 50) // 100) / units
+    beijing = None
+    if symbols is not None:
+        beijing = np.fromiter(
+            (str(symbol).endswith(".BJ") for symbol in symbols),
+            dtype=bool,
+            count=len(symbols),
+        )
+        if beijing.shape != previous.shape:
+            raise ValueError("北交所标的掩码形状与限价数组不一致")
+    bias = np.full(finite.sum(), 50, dtype=np.int64)
+    if beijing is not None:
+        bias[beijing[finite]] = 0 if up else 99
+    result[finite] = ((ticks * numerator[finite] + bias) // 100) / units
     return result

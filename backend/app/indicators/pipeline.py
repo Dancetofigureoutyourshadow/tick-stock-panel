@@ -818,13 +818,25 @@ def compute_limit_signals(
 
     # 理论涨停价 = prev_close × (1 + limit_pct)  整数算术，避免浮点误差
     df = df.with_columns(
-        polars_limit_price(pl.col("_prev_raw_close"), pl.col("_limit_pct"), up=True, scale=polars_tick_scale())
+        polars_limit_price(
+            pl.col("_prev_raw_close"),
+            pl.col("_limit_pct"),
+            up=True,
+            scale=polars_tick_scale(),
+            symbols=pl.col("symbol"),
+        )
         .alias("_theoretical_limit_up")
     )
 
     # 理论跌停价 = prev_close × (1 - limit_pct)
     df = df.with_columns(
-        polars_limit_price(pl.col("_prev_raw_close"), pl.col("_limit_pct"), up=False, scale=polars_tick_scale())
+        polars_limit_price(
+            pl.col("_prev_raw_close"),
+            pl.col("_limit_pct"),
+            up=False,
+            scale=polars_tick_scale(),
+            symbols=pl.col("symbol"),
+        )
         .alias("_theoretical_limit_down")
     )
 
@@ -2456,8 +2468,20 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame, *,
         pl.col("is_st"),
     ).alias("_limit_pct")
 
-    limit_up_price = polars_limit_price(prev_raw, limit_pct, up=True, scale=polars_tick_scale())
-    limit_down_price = polars_limit_price(prev_raw, limit_pct, up=False, scale=polars_tick_scale())
+    limit_up_price = polars_limit_price(
+        prev_raw,
+        limit_pct,
+        up=True,
+        scale=polars_tick_scale(),
+        symbols=pl.col("symbol"),
+    )
+    limit_down_price = polars_limit_price(
+        prev_raw,
+        limit_pct,
+        up=False,
+        scale=polars_tick_scale(),
+        symbols=pl.col("symbol"),
+    )
 
     # 生效涨跌停价: 维表日期与行情日期一致时优先使用交易所权威值;
     # 维表过期或价格缺失时回退自算理论价。旧版无 as_of 维表保持兼容。

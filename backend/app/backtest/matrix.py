@@ -2023,8 +2023,12 @@ def _limit_lock_matrices(
             & (current_raw > 0)
         )
         if valid.any():
-            up_price = numpy_limit_price(reference, limit_pct, up=True, scale=scales)
-            down_price = numpy_limit_price(reference, limit_pct, up=False, scale=scales)
+            up_price = numpy_limit_price(
+                reference, limit_pct, up=True, scale=scales, symbols=symbols,
+            )
+            down_price = numpy_limit_price(
+                reference, limit_pct, up=False, scale=scales, symbols=symbols,
+            )
             ordinal = trading_date.toordinal()
             if ordinal in quoted_days:
                 matches = quoted_dates == ordinal

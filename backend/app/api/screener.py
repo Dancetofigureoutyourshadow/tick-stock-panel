@@ -1270,15 +1270,19 @@ def limit_ladder(
 
     # 连板列由原始价格和判定价计算, 是当日是否封板的权威结果。
     # signal_limit_* 属于可编辑信号定义, 缺失或被改写时不能改变梯队事实。
-    def _limit_count(signal_col: str, consecutive_col: str) -> int:
+    def _limit_symbols(signal_col: str, consecutive_col: str) -> set[str]:
         if consecutive_col in df.columns:
-            return int(df.filter(pl.col(consecutive_col).fill_null(0) > 0).height)
-        if signal_col in df.columns:
-            return int(df.filter(pl.col(signal_col).fill_null(False)).height)
-        return 0
+            mask = pl.col(consecutive_col).fill_null(0) > 0
+        elif signal_col in df.columns:
+            mask = pl.col(signal_col).fill_null(False)
+        else:
+            return set()
+        return set(df.filter(mask)["symbol"].to_list())
 
-    count_up_raw = _limit_count("signal_limit_up", "consecutive_limit_ups")
-    count_down_raw = _limit_count("signal_limit_down", "consecutive_limit_downs")
+    up_limit_symbols = _limit_symbols("signal_limit_up", "consecutive_limit_ups")
+    down_limit_symbols = _limit_symbols("signal_limit_down", "consecutive_limit_downs")
+    count_up_raw = len(up_limit_symbols)
+    count_down_raw = len(down_limit_symbols)
 
     # 双方向 sealed 修正: 减去各自的假涨停(假涨停已归炸板, 不计入涨停数)
     depth_svc_global = getattr(request.app.state, "depth_service", None)
@@ -1292,9 +1296,15 @@ def limit_ladder(
         sealed_up_ready = bool(up_map) and depth_svc_global.is_sealed_ready(as_of)
         sealed_down_ready = bool(down_map) and depth_svc_global.is_sealed_ready(as_of)
         if up_map:
-            fake_up = sum(1 for v in up_map.values() if v.get("sealed") is False)
+            fake_up = sum(
+                1 for symbol, v in up_map.items()
+                if symbol in up_limit_symbols and v.get("sealed") is False
+            )
         if down_map:
-            fake_down = sum(1 for v in down_map.values() if v.get("sealed") is False)
+            fake_down = sum(
+                1 for symbol, v in down_map.items()
+                if symbol in down_limit_symbols and v.get("sealed") is False
+            )
     count_up = count_up_raw - fake_up if sealed_up_ready else count_up_raw
     count_down = count_down_raw - fake_down if sealed_down_ready else count_down_raw
 

@@ -128,13 +128,15 @@ def sync_st_history(
         provider = custom.get_provider(source)
         state = _read_state(root)
         target = root / "financials/st_name_changes/part.parquet"
+        coverage = getattr(provider, "st_history_coverage", None)
+        coverage_changed = bool(coverage and state.get("coverage_version") != coverage)
         previous = state.get("through_date") if state.get("provider") == source else None
         if current_only:
             if end_date != cn_today() or start_date not in (None, end_date):
                 raise ValueError("ST 当前状态同步仅支持当天，历史日期请使用范围补同步")
             start_date = end_date
         elif start_date is None:
-            if not target.exists():
+            if not target.exists() or coverage_changed:
                 previous = None
             start_date = min(end_date, date.fromisoformat(previous)) - timedelta(days=7) if previous else _HISTORY_START
         bootstrap = not current_only and start_date <= _HISTORY_START
@@ -156,9 +158,22 @@ def sync_st_history(
             | (pl.col("change_date") >= start_date.isoformat())
         )
         delta = incoming.join(old, on=list(SCHEMA), how="anti", nulls_equal=True)
+        replace_existing = (
+            coverage_changed
+            and bootstrap
+            and symbols is None
+            and not current_only
+            and set(supported) == set(requested)
+            and not incoming.is_empty()
+        )
+        baseline = pl.DataFrame(schema=SCHEMA) if replace_existing else old
         pending = sorted(set(state.get("pending_symbols", [])) | set(delta["symbol"]))
+        if replace_existing:
+            # Opening ordinary-name events affect every security's dated limit
+            # rule, including symbols omitted by an older incomplete source.
+            pending = sorted(set(pending) | set(supported))
         merged = pl.concat([
-            old.join(incoming.select("symbol", "change_date"), on=["symbol", "change_date"], how="anti"),
+            baseline.join(incoming.select("symbol", "change_date"), on=["symbol", "change_date"], how="anti"),
             incoming,
         ]).sort("symbol", "change_date")
         revision = uuid.uuid4().hex
@@ -175,7 +190,7 @@ def sync_st_history(
         # parquet or the final watermark write fails, a retry still recomputes.
         journal = {**state, "revision": revision, "pending_symbols": pending}
         _write_state(root, journal)
-        if delta.height:
+        if not merged.equals(old):
             atomic_write_parquet(merged, target)
         universe_id = hashlib.sha256("\n".join(supported).encode()).hexdigest()
         contiguous = bool(previous and start_date <= date.fromisoformat(previous) + timedelta(days=1))
@@ -185,6 +200,7 @@ def sync_st_history(
             **journal, "provider": source, "through_date": through,
             "last_success_at": cn_now().isoformat(), "last_request": result,
             "universe_id": universe_id, "complete_universe": complete,
+            "coverage_version": coverage,
         })
         return result
     finally:

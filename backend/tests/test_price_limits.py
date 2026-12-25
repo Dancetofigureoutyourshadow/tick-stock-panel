@@ -115,6 +115,92 @@ def test_polars_and_numpy_limit_prices_use_identical_half_up_rounding():
     assert numpy_limit_price(previous, limits, up=False)[0] == pytest.approx(17.96)
 
 
+def test_beijing_limit_prices_round_toward_zero_and_match_between_backends():
+    previous = np.array([9.79, 10.00, 18.90], dtype=np.float64)
+    limits = np.array([0.30, 0.30, 0.10], dtype=np.float64)
+    symbols = ["920169.BJ", "920001.BJ", "600001.SH"]
+    frame = pl.DataFrame({
+        "symbol": symbols,
+        "previous": previous,
+        "limit": limits,
+    })
+
+    for up, expected in (
+        (True, [12.72, 13.00, 20.79]),
+        (False, [6.86, 7.00, 17.01]),
+    ):
+        polars_values = frame.select(
+            polars_limit_price(
+                pl.col("previous"),
+                pl.col("limit"),
+                up=up,
+                symbols=pl.col("symbol"),
+            ).alias("price")
+        )["price"].to_numpy()
+        numpy_values = numpy_limit_price(
+            previous, limits, up=up, symbols=symbols,
+        )
+        np.testing.assert_allclose(polars_values, expected)
+        np.testing.assert_allclose(numpy_values, expected)
+
+
+def test_beijing_intraday_limit_signal_uses_truncated_limit_price():
+    from app.indicators.pipeline import _compute_limit_signals_today
+
+    symbol = "920169.BJ"
+    frame = pl.DataFrame({
+        "symbol": [symbol],
+        "date": [date(2024, 1, 2)],
+        "open": [9.50],
+        "high": [12.72],
+        "low": [9.40],
+        "close": [12.72],
+        "raw_close": [12.72],
+        "raw_high": [12.72],
+        "raw_low": [9.40],
+        "_prev_close_raw": [9.79],
+        "volume": [1000.0],
+    })
+    instrument = pl.DataFrame({"symbol": [symbol], "name": ["普通股"]})
+
+    result = _compute_limit_signals_today(frame, instrument)
+
+    assert result["limit_up_price"][0] == pytest.approx(12.715)
+    assert result["consecutive_limit_ups"][0] == 1
+
+
+def test_matrix_limit_lock_uses_beijing_truncated_limit_price(tmp_path):
+    root = tmp_path / "market"
+    rows = [
+        (date(2023, 12, 29), 9.79),
+        (date(2024, 1, 2), 12.72),
+    ]
+    for trade_date, close in rows:
+        partition = root / f"date={trade_date.isoformat()}"
+        partition.mkdir(parents=True)
+        pl.DataFrame({
+            "symbol": ["920169.BJ"],
+            "date": [trade_date],
+            "open": [close],
+            "high": [close],
+            "low": [close],
+            "close": [close],
+            "raw_close": [close],
+            "volume": [1000.0],
+        }).write_parquet(partition / "part.parquet")
+
+    market = load_market_data_matrix_from_parquet(
+        root,
+        rows[0][0],
+        rows[-1][0],
+        field_columns={"raw_close"},
+        instruments=pl.DataFrame({"symbol": ["920169.BJ"], "name": ["七丰精工"]}),
+        cache_root=tmp_path / "cache",
+    )
+
+    assert market.limit_up_locked[:, 0].tolist() == [0, 1]
+
+
 def test_matrix_uses_date_specific_st_limits_across_change(tmp_path):
     write_st_events(tmp_path, {"600001.SH": True})
     root = tmp_path / "market"

@@ -196,3 +196,72 @@ def test_ladder_limit_status_uses_streak_as_source_of_truth(
     stock = payload["tiers"][0]["stocks"][0]
     assert stock["status"] == status
     assert stock[consec_col] == 2
+
+
+@pytest.mark.parametrize(
+    ("direction", "consec_col", "status_main", "status_broken"),
+    [
+        ("up", "consecutive_limit_ups", "limit_up", "broken"),
+        ("down", "consecutive_limit_downs", "limit_down", "recovery"),
+    ],
+)
+def test_ladder_fake_depth_only_subtracts_current_limit_symbols(
+    tmp_path, monkeypatch, direction, consec_col, status_main, status_broken,
+):
+    snapshot = pl.DataFrame({
+        "symbol": ["600000.SH", "600001.SH"],
+        "name": ["示例甲", "示例乙"],
+        "close": [11.0, 12.0],
+        "change_pct": [0.1, 0.1],
+        "consecutive_limit_ups": [2, 1] if direction == "up" else [0, 0],
+        "consecutive_limit_downs": [2, 1] if direction == "down" else [0, 0],
+        "signal_broken_limit_up": [False, False],
+        "signal_limit_down_recovery": [False, False],
+    })
+    monkeypatch.setattr(
+        ScreenerService, "_load_enriched_for_date", lambda self, day: snapshot
+    )
+    monkeypatch.setattr(
+        ScreenerService, "load_prior_consecutive", lambda self, day, column: pl.DataFrame()
+    )
+
+    class _Depth:
+        def get_sealed_map(self, _as_of, is_down=False):
+            return {
+                "600000.SH": {"sealed": False, "vol": 10},
+                "600001.SH": {"sealed": True, "vol": 20},
+                "GHOST.SH": {"sealed": False, "vol": 30},
+            }
+
+        def is_sealed_ready(self, _as_of):
+            return True
+
+        def get_sealed_age(self, _as_of):
+            return 1.0
+
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path, db=_FakeDB(pl.DataFrame())),
+    )
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(repo=repo, depth_service=_Depth()),
+        ),
+    )
+
+    payload = screener_api.limit_ladder(
+        request, as_of=_AS_OF, direction=direction, ext_columns=None,
+    )
+
+    assert payload["counts_raw"][direction] == 2
+    assert payload["counts"][direction] == 1
+    statuses = {
+        stock["symbol"]: stock["status"]
+        for tier in payload["tiers"]
+        for stock in tier["stocks"]
+    }
+    assert statuses == {"600000.SH": status_broken, "600001.SH": status_main}
+    assert all(
+        stock["symbol"] != "GHOST.SH"
+        for tier in payload["tiers"]
+        for stock in tier["stocks"]
+    )

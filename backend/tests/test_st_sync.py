@@ -134,3 +134,55 @@ def test_current_only_queries_today_without_advancing_history_watermark(tmp_path
     result = st_sync.sync_st_history(tmp_path, current_only=True)
     assert result["start_date"] == result["end_date"] == "2026-12-09"
     assert st_sync._read_state(tmp_path)["through_date"] == "2026-12-08"
+
+
+def test_coverage_upgrade_bootstraps_and_replaces_incomplete_history(tmp_path, monkeypatch):
+    from datetime import date
+
+    old = write_st_events(tmp_path, {"600001.SH": True, "600002.SH": False})
+    stale = pl.DataFrame({
+        "symbol": ["600001.SH"],
+        "change_date": [date(2000, 1, 1)],
+        "announce_date": [date(2000, 1, 1)],
+        "name": ["旧来源误判"],
+        "is_st": [True],
+        "source": ["test:legacy"],
+    })
+    pl.concat([old, stale]).write_parquet(
+        tmp_path / "financials/st_name_changes/part.parquet",
+    )
+    source(monkeypatch, tmp_path, lambda *_args, **_kwargs: pytest.fail("升级应走全历史入口"))
+    full = pl.DataFrame([
+        ("600001.SH", "1991-01-02", "1991-01-02", "普通简称", False, "test:merged"),
+        ("600001.SH", "2024-05-06", "2024-05-06", "*ST简称", True, "test:merged"),
+        ("600002.SH", "1993-02-03", "1993-02-03", "普通简称", False, "test:merged"),
+    ], schema=st_sync.SCHEMA, orient="row")
+    calls = []
+
+    def full_history(symbols, start, end, **_kwargs):
+        calls.append((symbols, start, end))
+        return full
+
+    provider = SimpleNamespace(
+        get_st_history=full_history,
+        st_history_coverage="merged-v2",
+    )
+    monkeypatch.setattr(st_sync.custom, "get_provider", lambda _: provider)
+    monkeypatch.setattr(st_sync, "cn_today", lambda: date(2026, 12, 9))
+    st_sync._write_state(tmp_path, {
+        "provider": "fake",
+        "through_date": "2026-12-08",
+        "coverage_version": "legacy",
+    })
+
+    result = st_sync.sync_st_history(tmp_path)
+
+    assert calls == [(["600001.SH", "600002.SH"], "1990-01-01", "2026-12-09")]
+    assert result["incremental"] is False
+    assert result["events_total"] == 3
+    assert result["changed_symbols"] == ["600001.SH", "600002.SH"]
+    merged = pl.read_parquet(tmp_path / "financials/st_name_changes/part.parquet")
+    assert merged["change_date"].to_list() == ["1991-01-02", "2024-05-06", "1993-02-03"]
+    state = st_sync._read_state(tmp_path)
+    assert state["coverage_version"] == "merged-v2"
+    assert state["through_date"] == "2026-12-09"

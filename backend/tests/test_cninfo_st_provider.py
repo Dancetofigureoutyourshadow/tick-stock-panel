@@ -8,6 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import polars as pl
 import pytest
 import yaml
 
@@ -19,12 +20,19 @@ from app.data_providers.custom import packages
 def provider(tmp_path, monkeypatch):
     source_dir = Path(__file__).parents[2] / "plugins/finance/cninfo-st-source"
     doc = yaml.safe_load((source_dir / "plugin.yaml").read_text(encoding="utf-8"))
-    doc["version"] = "1.4.1-test"
+    doc["version"] = "1.5.0-test"
     plugin_root = tmp_path / "plugins/cninfo_st/versions" / doc["version"]
     shutil.copytree(source_dir, plugin_root)
     monkeypatch.setattr(config.settings, "data_dir", tmp_path)
     instance, status = packages.build_provider(doc)
     assert status == "已就绪"
+
+    class EmptyHistorySource:
+        def fetch_history(self, *_args, **_kwargs):
+            return []
+
+    instance.eastmoney = EmptyHistorySource()
+    instance.szse = EmptyHistorySource()
     try:
         yield instance
     finally:
@@ -55,6 +63,140 @@ def test_cninfo_plugin_loads_and_returns_historical_status_events(provider):
         ]
     finally:
         provider.close()
+
+
+def test_merged_history_fills_opening_baselines_and_prefers_announced_events(provider):
+    def cninfo_history(symbol, *, end=None, start=None):
+        if symbol != "600001.SH":
+            return []
+        return [{
+            "symbol": symbol,
+            "change_date": "2024-05-06",
+            "announce_date": "2024-04-30",
+            "name": "*ST巨潮",
+            "source": "cninfo:p_stock2109",
+        }]
+
+    provider.client.fetch_history = cninfo_history
+    provider.eastmoney.fetch_history = lambda **_kwargs: [
+        {"symbol": "600001.SH", "change_date": "2024-05-06", "announce_date": "2024-05-06",
+         "name": "*ST东方", "source": "eastmoney:RPT_IPO_ABSTOCK"},
+        {"symbol": "600002.SH", "change_date": "1994-02-24", "announce_date": "1994-02-24",
+         "name": "普通原始简称", "source": "eastmoney:RPT_IPO_ABSTOCK"},
+    ]
+    provider.szse.fetch_history = lambda: [
+        {"symbol": "000001.SZ", "change_date": "1991-04-03", "announce_date": "1991-04-03",
+         "name": "深发展A", "source": "szse:SSGSGMXX"},
+    ]
+
+    rows = provider.get_st_history(
+        ["600001.SH", "600002.SH", "000001.SZ"],
+        "1990-01-01",
+        "2026-12-09",
+    )
+
+    cni = rows.filter(pl.col("symbol") == "600001.SH").row(0, named=True)
+    assert cni["name"] == "*ST巨潮"
+    assert cni["announce_date"] == "2024-04-30"
+    assert cni["source"] == "cninfo:p_stock2109"
+    assert cni["is_st"] is True
+    assert rows.filter(pl.col("symbol") == "600002.SH")["is_st"].to_list() == [False]
+    assert rows.filter(pl.col("symbol") == "000001.SZ")["source"].to_list() == ["szse:SSGSGMXX"]
+
+
+def test_merged_incremental_history_excludes_changes_outside_the_window(provider):
+    provider.client.fetch_history = lambda *_args, **_kwargs: []
+    provider.eastmoney.fetch_history = lambda **_kwargs: [
+        {"symbol": "600001.SH", "change_date": "2024-01-02", "announce_date": "2024-01-02",
+         "name": "旧事件", "source": "eastmoney:RPT_IPO_ABSTOCK"},
+        {"symbol": "600001.SH", "change_date": "2026-12-08", "announce_date": "2026-12-08",
+         "name": "*ST新事件", "source": "eastmoney:RPT_IPO_ABSTOCK"},
+    ]
+    provider.szse.fetch_history = lambda: [
+        {"symbol": "000001.SZ", "change_date": "2026-12-01", "announce_date": "2026-12-01",
+         "name": "ST窗口内", "source": "szse:SSGSGMXX"},
+        {"symbol": "000001.SZ", "change_date": "2026-12-10", "announce_date": "2026-12-10",
+         "name": "窗口外", "source": "szse:SSGSGMXX"},
+    ]
+
+    rows = provider.get_st_history_incremental(
+        ["600001.SH", "000001.SZ"],
+        "2026-12-01",
+        "2026-12-09",
+    )
+
+    assert rows.select("symbol", "change_date").rows() == [
+        ("000001.SZ", "2026-12-01"),
+        ("600001.SH", "2026-12-08"),
+    ]
+
+
+def test_eastmoney_client_paginates_and_validates_full_history(provider):
+    import importlib
+    import json
+
+    source_module = importlib.import_module(type(provider).__module__.rsplit(".", 1)[0] + ".sources")
+    calls = []
+
+    def opener(request, **_kwargs):
+        params = parse_qs(urlparse(request.full_url).query)
+        calls.append(params)
+        page = int(params["pageNumber"][0])
+        row = {
+            "SECURITY_CODE": "600001",
+            "CHANGE_DATE": "2024-01-02 00:00:00",
+            "CHANGE_AFTER_FN": "*ST样本" if page == 1 else "样本",
+            "SECUCODE": "600001.SH",
+        }
+        payload = {"success": True, "code": 0, "result": {"pages": 2, "count": 2, "data": [row]}}
+        return BytesIO(json.dumps(payload).encode())
+
+    client = source_module.EastmoneyClient(opener=opener, sleeper=lambda _: None, retries=0)
+    rows = client.fetch_history(start="2024-01-01", end="2024-01-02")
+
+    assert len(rows) == 2
+    assert [row["name"] for row in rows] == ["*ST样本", "样本"]
+    assert [call["pageNumber"][0] for call in calls] == ["1", "2"]
+    assert all("CHANGE_DATE>='2024-01-01'" in call["filter"][0] for call in calls)
+
+
+def test_szse_xlsx_parser_reads_official_inline_string_sheet(provider, tmp_path):
+    import importlib
+    import zipfile
+
+    source_module = importlib.import_module(type(provider).__module__.rsplit(".", 1)[0] + ".sources")
+    sheet = """<?xml version="1.0" encoding="UTF-8"?>
+    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="1">
+          <c r="A1" t="inlineStr"><is><t>变更日期</t></is></c>
+          <c r="B1" t="inlineStr"><is><t>证券代码</t></is></c>
+          <c r="C1" t="inlineStr"><is><t>证券简称</t></is></c>
+          <c r="D1" t="inlineStr"><is><t>变更前简称</t></is></c>
+          <c r="E1" t="inlineStr"><is><t>变更后简称</t></is></c>
+        </row>
+        <row r="2">
+          <c r="A2" t="inlineStr"><is><t>2024-05-06</t></is></c>
+          <c r="B2" t="inlineStr"><is><t>000506</t></is></c>
+          <c r="C2" t="inlineStr"><is><t>招金黄金</t></is></c>
+          <c r="D2" t="inlineStr"><is><t>中润资源</t></is></c>
+          <c r="E2" t="inlineStr"><is><t>*ST中润</t></is></c>
+        </row>
+      </sheetData>
+    </worksheet>"""
+    archive_path = tmp_path / "szse.xlsx"
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("xl/worksheets/sheet1.xml", sheet)
+
+    rows = source_module.parse_szse_xlsx(archive_path.read_bytes())
+
+    assert rows == [{
+        "symbol": "000506.SZ",
+        "change_date": "2024-05-06",
+        "announce_date": "2024-05-06",
+        "name": "*ST中润",
+        "source": "szse:SSGSGMXX",
+    }]
 
 
 def test_incremental_plugin_passes_start_window_to_client(provider):
@@ -338,14 +480,14 @@ def test_failed_worker_stops_queued_requests(provider):
 
 
 @pytest.mark.parametrize("method", ["get_st_history", "get_st_history_incremental"])
-def test_pool_handles_empty_universe_and_rejects_unsupported_exchange(provider, method):
+def test_pool_handles_empty_universe_and_accepts_beijing(provider, method):
     provider.client.fetch_history = lambda *_args, **_kwargs: pytest.fail("不应发送请求")
     fetch = getattr(provider, method)
     result = fetch([], "2026-12-02", "2026-12-09")
     assert result.is_empty()
     assert set(result.columns) == {"symbol", "change_date", "announce_date", "name", "is_st", "source"}
-    with pytest.raises(ValueError, match="仅认证沪深"):
-        fetch(["899050.BJ"], "2026-12-02", "2026-12-09")
+    beijing = fetch(["899050.BJ"], "2026-12-02", "2026-12-09")
+    assert beijing.is_empty()
 
 
 def test_network_failure_cools_down_then_probes_before_restoring_concurrency(tmp_path, monkeypatch):
@@ -356,7 +498,7 @@ def test_network_failure_cools_down_then_probes_before_restoring_concurrency(tmp
 
     source_dir = Path(__file__).parents[2] / "plugins/finance/cninfo-st-source"
     doc = yaml.safe_load((source_dir / "plugin.yaml").read_text(encoding="utf-8"))
-    doc["version"] = "1.4.1-adaptive-test"
+    doc["version"] = "1.5.0-adaptive-test"
     plugin_root = tmp_path / "plugins/cninfo_st/versions" / doc["version"]
     shutil.copytree(source_dir, plugin_root)
     monkeypatch.setattr(config.settings, "data_dir", tmp_path)
@@ -374,6 +516,10 @@ def test_network_failure_cools_down_then_probes_before_restoring_concurrency(tmp
         sleeper=lambda seconds: (delays.append(seconds), clock.__setitem__(0, clock[0] + seconds)),
     )
     instance.guard = guard
+    instance.eastmoney = type("EmptyHistorySource", (), {
+        "fetch_history": lambda *_args, **_kwargs: [],
+    })()
+    instance.szse = instance.eastmoney
 
     lock = threading.Lock()
     starts, consecutive, fail_until = [], 0, 2

@@ -655,11 +655,23 @@ def watchlist_enriched(
         priced = trade_day.is_not_null() & pl.col("asset_type").is_in(["stock", "etf"]) & pl.col("prev_close").is_not_null()
         df = df.with_columns(
             pl.when(priced)
-            .then(polars_limit_price(pl.col("prev_close"), pct, up=True, scale=polars_tick_scale()))
+            .then(polars_limit_price(
+                pl.col("prev_close"),
+                pct,
+                up=True,
+                scale=polars_tick_scale(),
+                symbols=pl.col("symbol"),
+            ))
             .otherwise(None)
             .alias("limit_up_price"),
             pl.when(priced)
-            .then(polars_limit_price(pl.col("prev_close"), pct, up=False, scale=polars_tick_scale()))
+            .then(polars_limit_price(
+                pl.col("prev_close"),
+                pct,
+                up=False,
+                scale=polars_tick_scale(),
+                symbols=pl.col("symbol"),
+            ))
             .otherwise(None)
             .alias("limit_down_price"),
         )

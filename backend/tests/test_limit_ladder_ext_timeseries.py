@@ -265,3 +265,41 @@ def test_ladder_fake_depth_only_subtracts_current_limit_symbols(
         for tier in payload["tiers"]
         for stock in tier["stocks"]
     )
+
+
+def test_ladder_payload_keeps_security_status_fields(tmp_path, monkeypatch):
+    snapshot = pl.DataFrame({
+        "symbol": ["600000.SH", "600001.SH"],
+        "name": ["普通主板", "*ST示例"],
+        "close": [11.0, 5.0],
+        "change_pct": [0.1, 0.05],
+        "consecutive_limit_ups": [1, 1],
+        "consecutive_limit_downs": [0, 0],
+        "signal_broken_limit_up": [False, False],
+        "is_st": [False, True],
+        "is_delisted": [False, False],
+        "asset_type": ["stock", "stock"],
+    })
+    monkeypatch.setattr(
+        ScreenerService, "_load_enriched_for_date", lambda self, day: snapshot
+    )
+    monkeypatch.setattr(
+        ScreenerService, "load_prior_consecutive", lambda self, day, column: pl.DataFrame()
+    )
+
+    payload = screener_api.limit_ladder(
+        _request(tmp_path, pl.DataFrame()),
+        as_of=_AS_OF,
+        direction="up",
+        ext_columns=None,
+    )
+
+    stocks = {
+        stock["symbol"]: stock
+        for tier in payload["tiers"]
+        for stock in tier["stocks"]
+    }
+    assert stocks["600000.SH"]["is_st"] is False
+    assert stocks["600001.SH"]["is_st"] is True
+    assert stocks["600000.SH"]["is_delisted"] is False
+    assert stocks["600000.SH"]["asset_type"] == "stock"

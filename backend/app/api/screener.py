@@ -1481,7 +1481,11 @@ def limit_ladder(
                         pass
 
     # 选择输出列
-    cols = ["symbol", "name", "close", "change_pct", "boards", "status", consec_col, "sealed_status", "sealed_vol", "is_one_word"] + ext_col_names
+    cols = [
+        "symbol", "name", "close", "change_pct", "boards", "status", consec_col,
+        "sealed_status", "sealed_vol", "is_one_word", "is_st", "is_delisted",
+        "asset_type",
+    ] + ext_col_names
     df = df.select([c for c in cols if c in df.columns])
     # 排序: boards 降序, status 按主状态→炸/翘→断/止
     status_order = pl.when(pl.col("status") == status_main).then(0)

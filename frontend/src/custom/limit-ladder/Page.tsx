@@ -702,10 +702,10 @@ function isStatusKey(key: FilterKey): boolean {
 
 function filterTiers(tiers: LimitLadderTier[], keys: Set<FilterKey>, bf?: BrokenFailedConfig): LimitLadderTier[] {
   const cfg = { ...DEFAULT_BF, ...bf }
-  if (keys.size === 0) return tiers
-
   const statusKeys = [...keys].filter(isStatusKey)
-  const boardKeys = [...keys].filter(k => !isStatusKey(k))
+  const selectedBoardKeys = [...keys].filter(k => !isStatusKey(k))
+  const boardKeys = selectedBoardKeys.filter(k => k !== 'st')
+  const includeSt = selectedBoardKeys.includes('st')
 
   return tiers
     .map(t => ({
@@ -720,16 +720,25 @@ function filterTiers(tiers: LimitLadderTier[], keys: Set<FilterKey>, bf?: Broken
         if (isBrokenLike && !cfg.brokenShow) return false
         // 断板/止跌：是否显示
         if (s.status === 'failed' && !cfg.failedShow) return false
+        // ST 是独立开关，选中后纳入 ST，不选时在所有普通板块中排除。
+        if (s.is_st === true) return includeSt && (statusKeys.length === 0 || statusKeys.some(k => matchFilter(s, k)))
         // 状态组 AND 板块组：两组各至少匹配一个
         const statusOk = statusKeys.length === 0 || statusKeys.some(k => matchFilter(s, k))
         if (!statusOk) return false
-        const boardOk = boardKeys.length === 0 || boardKeys.some(k => matchFilter(s, k))
+        const boardOk = boardKeys.length > 0
+          ? boardKeys.some(k => matchFilter(s, k))
+          : selectedBoardKeys.length === 0
         if (!boardOk) return false
         return true
       }),
     }))
     .map(t => ({ ...t, count: t.stocks.length }))
     .filter(t => t.count > 0)
+}
+
+function countLimitRows(tiers: LimitLadderTier[], direction: Direction): number {
+  const mainStatus = direction === 'down' ? 'limit_down' : 'limit_up'
+  return tiers.reduce((count, tier) => count + tier.stocks.filter(stock => stock.status === mainStatus || !stock.status).length, 0)
 }
 
 // ===== 过滤持久化 =====
@@ -987,8 +996,9 @@ function sortLadderStocks(
     })
 }
 
-function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick, selectedTag, onSelectTag, onDimensionClick, direction, sealMode, monitoredSymbols, ladderRules, onMonitorChange, hasDepth, activeSymbol }: {
+function TierGroup({ tier, limitCount, defaultOpen, extFields, filterKeys, bf, onStockClick, selectedTag, onSelectTag, onDimensionClick, direction, sealMode, monitoredSymbols, ladderRules, onMonitorChange, hasDepth, activeSymbol }: {
   tier: LimitLadderTier
+  limitCount: number
   defaultOpen: boolean
   extFields: ExtFieldConfig
   filterKeys: Set<FilterKey>
@@ -1016,7 +1026,7 @@ function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick,
   const showBroken = (filterKeys.has('broken') || filterKeys.has('recovery')) && cfg.brokenShow
   const showFailed = filterKeys.has('failed') && cfg.failedShow
 
-  const luCount = tier.stocks.filter(s => s.status === mainStatus || !s.status).length
+  const luCount = limitCount
   const brCount = cfg.brokenCount ? tier.stocks.filter(s => s.status === brokenStatus).length : 0
   const faCount = cfg.failedCount ? tier.stocks.filter(s => s.status === 'failed').length : 0
 
@@ -1563,6 +1573,16 @@ function LimitLadderView({ search }: { search: string }) {
       return prevKey?.[1] === (asOf || undefined) && prevKey?.[3] === direction ? prev : undefined
     },
   })
+  const countDirection = direction === 'up' ? 'down' : 'up'
+  const { data: countDirectionData } = useQuery({
+    queryKey: [...QK.limitLadder(asOf || undefined), extColumnsParam, countDirection],
+    queryFn: () => api.limitLadder(asOf || undefined, extColumnsParam, countDirection),
+    staleTime: 5 * 60_000,
+    placeholderData: (prev: any, prevQuery: any) => {
+      const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
+      return prevKey?.[1] === (asOf || undefined) && prevKey?.[3] === countDirection ? prev : undefined
+    },
+  })
   const handleOpenDimension = useCallback((kind: DimensionKind, value: string, sourceField?: string) => {
     if (!sourceField) return
     setDimensionTarget({ kind, value, sourceField, date: (data?.as_of ?? asOf) || undefined })
@@ -1571,6 +1591,31 @@ function LimitLadderView({ search }: { search: string }) {
   const rawTiers = data?.tiers ?? []
   // filterTiers 每次返回新数组, 不 memo 会破坏 React.memo(StockCard) 且全梯队二次排序
   const tiers = useMemo(() => filterTiers(rawTiers, filterKeys, extFields.bf), [rawTiers, filterKeys, extFields.bf])
+  const boardFilterKeys = useMemo(
+    () => new Set([...filterKeys].filter(key => !isStatusKey(key))),
+    [filterKeys],
+  )
+  const boardFilteredTiers = useMemo(
+    () => filterTiers(rawTiers, boardFilterKeys, extFields.bf),
+    [rawTiers, boardFilterKeys, extFields.bf],
+  )
+  const overviewTiers = useMemo(
+    () => boardFilteredTiers.filter(tier => countLimitRows([tier], direction) > 0),
+    [boardFilteredTiers, direction],
+  )
+  const countDirectionTiers = countDirectionData?.tiers ?? []
+  const countDirectionBoardTiers = useMemo(
+    () => filterTiers(countDirectionTiers, boardFilterKeys, extFields.bf),
+    [countDirectionTiers, boardFilterKeys, extFields.bf],
+  )
+  const limitCounts = direction === 'up'
+    ? { up: countLimitRows(boardFilteredTiers, 'up'), down: countDirectionData ? countLimitRows(countDirectionBoardTiers, 'down') : undefined }
+    : { up: countDirectionData ? countLimitRows(countDirectionBoardTiers, 'up') : undefined, down: countLimitRows(boardFilteredTiers, 'down') }
+  const tierLimitCounts = useMemo(() => {
+    const counts = new Map<number, number>()
+    for (const tier of boardFilteredTiers) counts.set(tier.boards, countLimitRows([tier], direction))
+    return counts
+  }, [boardFilteredTiers, direction])
   const displayDate = data?.as_of ?? asOf
 
   // 单源: 梯队按展示同款过滤+排序一次 (监控优先 → 状态 → 封单量),
@@ -1664,7 +1709,7 @@ function LimitLadderView({ search }: { search: string }) {
                 }`}
               >
                 <span>涨停</span>
-                <span>{data?.counts?.up ?? 0}</span>
+                <span>{limitCounts.up ?? '—'}</span>
               </button>
               <button
                 onClick={() => direction !== 'down' && toggleDirection('down')}
@@ -1675,7 +1720,7 @@ function LimitLadderView({ search }: { search: string }) {
                 }`}
               >
                 <span>跌停</span>
-                <span>{data?.counts?.down ?? 0}</span>
+                <span>{limitCounts.down ?? '—'}</span>
               </button>
             </div>
           </div>
@@ -1783,7 +1828,7 @@ function LimitLadderView({ search }: { search: string }) {
       />
 
       {/* 总览条 + 日期 */}
-      <OverviewBar tiers={tiers} dateValue={dateValue} onDateChange={setAsOf} filterKeys={filterKeys} bf={extFields.bf} direction={direction} />
+      <OverviewBar tiers={overviewTiers} dateValue={dateValue} onDateChange={setAsOf} filterKeys={filterKeys} bf={extFields.bf} direction={direction} />
 
       {/* 概念统计 */}
       {(extFields.showConceptStats ?? true) && (
@@ -1820,6 +1865,7 @@ function LimitLadderView({ search }: { search: string }) {
           <TierGroup
             key={t.boards}
             tier={t}
+            limitCount={tierLimitCounts.get(t.boards) ?? 0}
             defaultOpen={t.boards >= 1 || t.count <= 8}
             extFields={resolvedExtFields}
             filterKeys={filterKeys}

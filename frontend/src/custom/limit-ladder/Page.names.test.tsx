@@ -14,6 +14,17 @@ vi.mock('@/components/StockPreviewDialog', () => ({
     symbol && <div data-preview={symbol}>{name}</div>,
 }))
 
+if (!globalThis.localStorage) {
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      clear: vi.fn(),
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    },
+  })
+}
+
 it.each(['up', 'down'] as const)('keeps names, stock navigation and the requested ladder in %s mode', async direction => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   localStorage.clear()

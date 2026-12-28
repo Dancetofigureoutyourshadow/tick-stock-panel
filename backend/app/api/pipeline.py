@@ -100,11 +100,12 @@ async def _submit_job(repo, quote_service, make_run) -> dict:
             logger.warning("pipeline job %s cancelled", job_id)
         except daily_pipeline.PipelineStageError as e:
             logger.exception("pipeline job failed")
-            job_store.fail(job_id, str(e), result=e.result)
+            job_store.fail(job_id, str(e), result=e.result, stage=e.failed_stage)
             invalidate_storage_cache()
         except Exception as e:  # noqa: BLE001
             logger.exception("pipeline job failed")
-            job_store.fail(job_id, str(e))
+            stage = e.failed_stage if isinstance(e, daily_pipeline.PipelineStageError) else None
+            job_store.fail(job_id, str(e), stage=stage)
             invalidate_storage_cache()
         finally:
             release_run_slot(job_id)

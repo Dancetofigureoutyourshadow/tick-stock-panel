@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from datetime import date
 
@@ -15,7 +15,7 @@ from app.enriched_generation import (
     enriched_publication_incomplete,
 )
 from app.market_time import cn_today
-from app.parquet import scan_enriched_parquet
+from app.parquet import is_appledouble, scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.repository.storage import (
     _ENRICHED_WARMUP_MAX_ATTEMPTS,
@@ -797,7 +797,11 @@ class CacheMixin:
     def _refresh_instruments(self) -> None:
         """加载 instruments 到内存。"""
         try:
-            files = sorted((self.store.data_dir / "instruments").rglob("*.parquet"))
+            files = sorted(
+                path
+                for path in (self.store.data_dir / "instruments").rglob("*.parquet")
+                if not is_appledouble(path)
+            )
             if not files:
                 return
             # 先合并各文件的字段，旧文件缺少 as_of 时也能使用新文件的日期。
@@ -1058,8 +1062,10 @@ class CacheMixin:
         end: date,
         symbols: list[str] | None = None,
         columns: list[str] | None = None,
+        *,
+        include_previous: bool = False,
     ) -> pl.DataFrame | None:
-        """从预计算 enriched 历史缓存返回完整区间；缓存不覆盖时返回 None。"""
+        """从预计算缓存返回完整区间，可附带前一交易日。缓存不覆盖时返回 None。"""
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_history_cache is None:
             if self._enriched_warming:
@@ -1088,6 +1094,12 @@ class CacheMixin:
         cache_max = cache["date"].max()
         if cache_min > start or cache_max < end:
             return None
+
+        if include_previous:
+            dates = self._history_trading_dates(cache)
+            pos = bisect_left(dates, start)
+            if pos:
+                start = dates[pos - 1]
 
         df = cache
         if columns:

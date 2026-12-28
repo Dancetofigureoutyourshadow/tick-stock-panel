@@ -1546,8 +1546,28 @@ def recompute_daily_symbols(
     files = repo.daily_repair_files(asset_type)
     if not files:
         raise ValueError("没有可用于重算的原始日K")
+
+    def register_defects(issues):
+        if not issues:
+            return
+        daily_health.record_issues(root, issues)
+        first = issues[0]
+        codes = "、".join(first.symbols[:5]) or "无法定位具体标的"
+        raise data_integrity.HistoricalDataError(
+            f"{daily_health.ASSET_LABELS[asset_type]}在 {first.day} 的原始历史日K仍异常"
+            f"（{codes}：{first.reason}），未发布指标。"
+            "已登记待处理项，请到 数据→自检/修补 处理后重试", issues,
+        )
+
+    def collect_history(scan: pl.LazyFrame) -> pl.DataFrame:
+        try:
+            return scan.collect(engine="streaming")
+        except (OSError, pl.exceptions.PolarsError):
+            register_defects(data_integrity.inspect_unreadable_history(root, daily_dirname(asset_type), files))
+            raise
+
     raw_scan = scan_daily_parquet(files, glob=False, cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
-    selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
+    selected = sorted(set(symbols)) if symbols is not None else collect_history(raw_scan.select("symbol").unique())["symbol"].to_list()
     if not selected:
         raise ValueError("没有可用于重算的股票")
     if asset_type == "etf":
@@ -1567,19 +1587,10 @@ def recompute_daily_symbols(
     try:
         for offset in range(0, len(selected), batch_size):
             batch = selected[offset:offset + batch_size]
-            raw = raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]).collect(engine="streaming")
+            raw = collect_history(raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]))
             bad = data_integrity.invalid_daily_rows(raw)
             if not bad.is_empty():
-                issues = data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad)
-                daily_health.record_issues(root, issues)
-                if issues:
-                    first = issues[0]
-                    codes = "、".join(first.symbols[:5]) or "无法定位具体标的"
-                    raise ValueError(
-                        f"{daily_health.ASSET_LABELS[asset_type]}在 {first.day} 的原始历史日K仍异常"
-                        f"（{codes}：{first.reason}）, 未发布指标。"
-                        "已加入自检报告，请到 数据→自检/修补 处理后重试"
-                    )
+                register_defects(data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad))
                 raise ValueError("原始日K未通过校验或在检查期间发生变化，请重新自检或完成当日日K同步后重试，未发布指标")
             enriched = compute_enriched(
                 raw,
@@ -1602,7 +1613,8 @@ def recompute_daily_symbols(
         publication.abandon()
         raise
     table = enriched_dirname(asset_type)
-    repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table))
+    if not repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table)):
+        raise RuntimeError(f"{daily_health.ASSET_LABELS[asset_type]}指标视图刷新失败，请检查数据目录后继续重算")
     repo.invalidate_enriched_asset(asset_type)
     return written
 
@@ -2148,6 +2160,7 @@ def compute_enriched_today(
         pl.col("high").alias("raw_high"),
         pl.col("low").alias("raw_low"),
     ])
+    af = pl.lit(1.0)
     if "_adj_factor" in df.columns:
         af = pl.col("_adj_factor").fill_null(1.0)
         df = df.with_columns([
@@ -2164,28 +2177,32 @@ def compute_enriched_today(
     df = df.with_columns(pl.lit(False).alias("ex_rights"))
 
     # ---- 基础涨跌 ----
-    # prev_close: 有则直接用 (来自 API quote_extra, raw), 需要乘 adj_factor 对齐复权价
-    if "prev_close" not in df.columns:
-        prev_close = pl.col("close_right") if "close_right" in df.columns else pl.col("close")
-        df = df.with_columns(prev_close.alias("prev_close"))
-    else:
-        # 行情源的当日参考价在任何复权转换前保存，涨跌停判定使用原价。
-        df = df.with_columns(pl.col("prev_close").alias("_prev_close_raw"))
-        if "_adj_factor" in df.columns:
-            df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
+    # 同一批快照可能仅部分股票有参考价。历史收盘价已复权，只用于补算指标，
+    # 不能代替行情源的原始参考价来推断当日涨跌停。
+    def positive_price(column: str) -> pl.Expr:
+        if column not in df.columns:
+            return pl.lit(None, dtype=pl.Float64)
+        price = pl.col(column).cast(pl.Float64, strict=False)
+        return pl.when(price.is_finite() & (price > 0)).then(price)
 
-    # change_pct / change_amount / amplitude: 有则直接用, 无则计算
-    if "change_pct" not in df.columns:
-        df = df.with_columns((pl.col("close") / pl.col("prev_close") - 1).alias("change_pct"))
-    if "change_amount" not in df.columns:
-        df = df.with_columns((pl.col("close") - pl.col("prev_close")).alias("change_amount"))
-    if "amplitude" not in df.columns:
-        df = df.with_columns(
-            pl.when(pl.col("prev_close") > 0)
-              .then((pl.col("high") - pl.col("low")) / pl.col("prev_close"))
-              .otherwise(None)
-              .alias("amplitude"),
-        )
+    raw_prev = positive_price("prev_close")
+    df = df.with_columns(
+        raw_prev.alias("_prev_close_raw"),
+        pl.coalesce(raw_prev * af, positive_price("close_right")).alias("prev_close"),
+    )
+    prev = pl.col("prev_close")
+    close = positive_price("close")
+    changes = []
+    for field, computed in (
+        ("change_pct", close / prev - 1),
+        ("change_amount", close - prev),
+        ("amplitude", pl.when(close.is_not_null()).then((pl.col("high") - pl.col("low")) / prev)),
+    ):
+        if field in df.columns:
+            value = pl.col(field).cast(pl.Float64, strict=False)
+            computed = pl.when(value.is_finite()).then(value).otherwise(computed)
+        changes.append(computed.alias(field))
+    df = df.with_columns(changes)
 
     # ---- EMA (递推) ----
     df = df.with_columns([
@@ -2442,14 +2459,14 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame, *,
     # 换手率: API 有则直接用, 缺失值或无列时从 float_shares 补算; 都不可用时补空列防缺列 (#622)
     if "float_shares" in df.columns and "volume" in df.columns:
         computed = (
-            pl.when(pl.col("float_shares") > 0)
+            pl.when(pl.col("float_shares").is_finite() & (pl.col("float_shares") > 0))
               .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
               .otherwise(None)
         )
         if "turnover_rate" in df.columns:
+            supplied = pl.col("turnover_rate").cast(pl.Float64, strict=False)
             df = df.with_columns(
-                pl.coalesce(pl.col("turnover_rate").cast(pl.Float64, strict=False), computed)
-                  .alias("turnover_rate")
+                pl.when(supplied.is_finite()).then(supplied).otherwise(computed).alias("turnover_rate")
             )
         else:
             df = df.with_columns(computed.alias("turnover_rate"))

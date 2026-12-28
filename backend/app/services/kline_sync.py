@@ -361,6 +361,15 @@ def _sync_daily_batch_with_client(
             raw = _daily_batch_request(
                 tf, chunk, start_time=start_time, end_time=end_time, count=count,
             )
+        except SDKCallTimeoutError as e:
+            logger.warning("batch fetch timed out for %d symbols (chunk %d/%d): %s",
+                           len(chunk), i + 1, len(chunks), e)
+            failed_syms.extend(chunk)
+            if on_chunk_done:
+                # 心跳: 分块失败也推进进度/取消检查点, 防持续超时的同步
+                # 长时间无上报(reap 误判)且协作取消无边界可退出。
+                on_chunk_done(i + 1, len(chunks))
+            continue
         except Exception as e:  # noqa: BLE001
             logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
                            len(chunk), i + 1, len(chunks), e)

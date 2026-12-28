@@ -19,7 +19,7 @@ import {
   WandSparkles,
   Upload,
 } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { EndpointTestDialog } from '@/components/EndpointTestDialog'
 import { api, type ExtDataConfig } from '@/lib/api'
 import {
@@ -171,6 +171,10 @@ export function Data() {
   const [showCreateExt, setShowCreateExt] = useState(false)
   const [showImportExt, setShowImportExt] = useState(false)
   const [showRepair, setShowRepair] = useState(false)
+  const location = useLocation()
+  useEffect(() => {
+    if (location.state?.openIntegrity) setShowRepair(true)
+  }, [location.key, location.state])
   const [editingExt, setEditingExt] = useState<ExtDataConfig | null>(null)
   const [indexBatchInput, setIndexBatchInput] = useState('100')
 
@@ -309,7 +313,7 @@ export function Data() {
       const t = setTimeout(() => setActiveJobId(null), 5_000)
       return () => clearTimeout(t)
     }
-  }, [job.data?.status])
+  }, [job.data?.id, job.data?.status])
 
   useEffect(() => {
     if (job.isError && /404/.test(String((job.error as any)?.message ?? ''))) {
@@ -1076,7 +1080,7 @@ export function Data() {
       <AnimatePresence>
         {showRepair && (
           <SettingsModal title="日K数据自检与修补" width="max-w-3xl" onClose={() => setShowRepair(false)}>
-            <DataIntegrityPanel hasCap={hasDailyBatchCap} isRunning={!!activeJobId}
+            <DataIntegrityPanel hasCap={hasDailyBatchCap} isRunning={!!activeJobId && (!job.data || isRunning)}
               job={job.data}
               defaultAssets={[
                 ...(prefs.data?.pipeline_pull_a_share !== false ? ['stock' as const] : []),

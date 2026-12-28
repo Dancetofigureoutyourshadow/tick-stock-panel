@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from tickflow import InternalServerError
 
 from app.api import pipeline
 from app.api.kline import search_instruments
@@ -23,6 +24,7 @@ from app.tickflow.repository import DataStore, KlineRepository
 
 SYMBOLS = {"SH": ["600312.SH"], "SZ": ["000001.SZ", "300996.SZ"], "BJ": ["920001.BJ"]}
 ALL_SYMBOLS = [symbol for symbols in SYMBOLS.values() for symbol in symbols]
+RETRY_ATTEMPTS = len(instrument_sync._RETRY_DELAYS) + 1
 
 
 def _seed(path, markets=SYMBOLS):
@@ -78,11 +80,28 @@ def test_only_retry_unavailable_market(tmp_path, requests_by_market, market):
     assert updated["name"].to_list() == ["新名称"] * len(ALL_SYMBOLS)
 
 
+def test_service_unavailable_retries_sz_and_bj_across_full_backoff(
+    tmp_path, requests_by_market,
+):
+    replies, calls = requests_by_market
+    error = InternalServerError(
+        "No server is available to handle this request.",
+        code="SERVICE_UNAVAILABLE",
+        status_code=503,
+    )
+    replies["SZ"] = [error] * (RETRY_ATTEMPTS - 1)
+    replies["BJ"] = [error] * (RETRY_ATTEMPTS - 1)
+
+    assert instrument_sync.sync_instruments(tmp_path) == len(ALL_SYMBOLS)
+    assert calls == {"SH": 1, "SZ": RETRY_ATTEMPTS, "BJ": RETRY_ATTEMPTS}
+    assert [c.args[0] for c in instrument_sync.sleep.call_args_list] == [1, 2, 4, 8, 16]
+
+
 @pytest.mark.parametrize("market", SYMBOLS)
 @pytest.mark.parametrize("reply", [[], None, TimeoutError("private-url"), [{"symbol": None}]])
 def test_failure_never_replaces_previous_file(tmp_path, requests_by_market, market, reply, caplog):
     replies, calls = requests_by_market
-    replies[market] = [reply] * 3
+    replies[market] = [reply] * RETRY_ATTEMPTS
     target = _seed(tmp_path)
     before = (target.read_bytes(), target.stat().st_mtime_ns)
 
@@ -90,17 +109,17 @@ def test_failure_never_replaces_previous_file(tmp_path, requests_by_market, mark
         instrument_sync.sync_instruments(tmp_path)
 
     assert "private-url" not in str(failure.value) + caplog.text
-    assert calls == {ex: 3 if ex == market else 1 for ex in SYMBOLS}
+    assert calls == {ex: RETRY_ATTEMPTS if ex == market else 1 for ex in SYMBOLS}
     assert (target.read_bytes(), target.stat().st_mtime_ns) == before
 
 
 def test_first_sync_cannot_publish_partial_list(tmp_path, requests_by_market):
     replies, calls = requests_by_market
-    replies["SZ"] = [[{"symbol": "600312.SH"}]] * 3
-    replies["BJ"] = [[]] * 3
+    replies["SZ"] = [[{"symbol": "600312.SH"}]] * RETRY_ATTEMPTS
+    replies["BJ"] = [[]] * RETRY_ATTEMPTS
     with pytest.raises(instrument_sync.InstrumentSyncError, match=r"SZ.*BJ.*未写入"):
         instrument_sync.sync_instruments(tmp_path)
-    assert calls == {"SH": 1, "SZ": 3, "BJ": 3}
+    assert calls == {"SH": 1, "SZ": RETRY_ATTEMPTS, "BJ": RETRY_ATTEMPTS}
     assert not (tmp_path / "instruments" / "instruments.parquet").exists()
 
 
@@ -109,11 +128,11 @@ def test_partial_shenzhen_response_cannot_drop_whole_code_range(tmp_path, reques
     replies, calls = requests_by_market
     target = _seed(tmp_path)
     before = target.read_bytes()
-    replies["SZ"] = [[{"symbol": remaining}]] * 3
+    replies["SZ"] = [[{"symbol": remaining}]] * RETRY_ATTEMPTS
 
     with pytest.raises(instrument_sync.InstrumentSyncError, match=r"深市.*保留"):
         instrument_sync.sync_instruments(tmp_path)
-    assert calls == {"SH": 1, "SZ": 3, "BJ": 1}
+    assert calls == {"SH": 1, "SZ": RETRY_ATTEMPTS, "BJ": 1}
     assert target.read_bytes() == before
 
 
@@ -125,7 +144,7 @@ def test_incomplete_or_invalid_shenzhen_cannot_be_published_on_first_sync(
     tmp_path, requests_by_market, symbols,
 ):
     replies, _ = requests_by_market
-    replies["SZ"] = [[{"symbol": s} for s in symbols]] * 3
+    replies["SZ"] = [[{"symbol": s} for s in symbols]] * RETRY_ATTEMPTS
     with pytest.raises(instrument_sync.InstrumentSyncError, match=r"深市.*未写入"):
         instrument_sync.sync_instruments(tmp_path)
     assert not (tmp_path / "instruments" / "instruments.parquet").exists()
@@ -161,7 +180,9 @@ def test_exchange_metadata_must_match_symbol_suffix(tmp_path, requests_by_market
     replies, _ = requests_by_market
     target = _seed(tmp_path)
     before = target.read_bytes()
-    replies["SH"] = [[{"symbol": "600312.SH", "exchange": "SZ", "type": "stock"}]] * 3
+    replies["SH"] = [
+        [{"symbol": "600312.SH", "exchange": "SZ", "type": "stock"}]
+    ] * RETRY_ATTEMPTS
 
     with pytest.raises(instrument_sync.InstrumentSyncError, match=r"沪市.*市场与代码不一致"):
         instrument_sync.sync_instruments(tmp_path)
@@ -180,7 +201,7 @@ def test_free_sdk_does_not_multiply_retries(tmp_path, monkeypatch):
 
     with pytest.raises(instrument_sync.InstrumentSyncError, match=r"SH.*SZ.*BJ"):
         instrument_sync.sync_instruments(tmp_path)
-    assert send.call_count == 9  # 三市各三次，含首次
+    assert send.call_count == 3 * RETRY_ATTEMPTS
 
 
 def test_custom_source_without_instrument_api_uses_tickflow(tmp_path, monkeypatch, requests_by_market):
@@ -202,7 +223,9 @@ def test_custom_source_retries_whole_snapshot_without_switching_sources(
     before = target.read_bytes()
     rows = [{"symbol": symbol} for symbol in ALL_SYMBOLS]
     provider = Mock()
-    provider.get_instruments.side_effect = [TimeoutError(), rows[:2], rows if recovers else rows[1:]]
+    replies = [TimeoutError(), rows[:2]]
+    replies.extend([rows] if recovers else [rows[1:]] * (RETRY_ATTEMPTS - len(replies)))
+    provider.get_instruments.side_effect = replies
     monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "customsrc")
     monkeypatch.setattr(custom, "is_custom_provider", lambda name: True)
     monkeypatch.setattr(custom, "get_provider", lambda name: provider)
@@ -214,7 +237,7 @@ def test_custom_source_retries_whole_snapshot_without_switching_sources(
         with pytest.raises(instrument_sync.InstrumentSyncError, match="SH"):
             instrument_sync.sync_instruments(tmp_path)
         assert target.read_bytes() == before
-    assert provider.get_instruments.call_count == 3
+    assert provider.get_instruments.call_count == (3 if recovers else RETRY_ATTEMPTS)
     assert not calls
 
 
@@ -222,7 +245,7 @@ def test_premarket_job_reports_failure_without_refreshing_caches(
     tmp_path, monkeypatch, requests_by_market,
 ):
     replies, _ = requests_by_market
-    replies["SZ"] = [[]] * 3
+    replies["SZ"] = [[]] * RETRY_ATTEMPTS
     _seed(tmp_path)
     repo = Mock()
     repo.store.data_dir = tmp_path
@@ -247,7 +270,7 @@ def test_premarket_job_reports_failure_without_refreshing_caches(
 @pytest.mark.parametrize("previous", ["absent", "missing_sz", "partial_sz", "unreadable"])
 def test_pipeline_stops_without_complete_universe(tmp_path, monkeypatch, requests_by_market, previous):
     replies, _ = requests_by_market
-    replies["SZ"] = [[]] * 3
+    replies["SZ"] = [[]] * RETRY_ATTEMPTS
     if previous != "absent":
         target = _seed(tmp_path, ["SH", "BJ"])
         if previous == "partial_sz":
@@ -272,7 +295,7 @@ def test_postmarket_keeps_search_and_universe_and_reports_failure(
     tmp_path, monkeypatch, requests_by_market, manual,
 ):
     replies, _ = requests_by_market
-    replies["SZ"] = [TimeoutError()] * 3
+    replies["SZ"] = [TimeoutError()] * RETRY_ATTEMPTS
     target = _seed(tmp_path)
     before = target.read_bytes()
     jobs = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")

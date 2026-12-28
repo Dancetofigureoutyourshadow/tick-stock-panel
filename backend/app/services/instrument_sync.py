@@ -24,7 +24,8 @@ logger = logging.getLogger(__name__)
 
 _EXCHANGES = {"SH": "沪市", "SZ": "深市", "BJ": "北交所"}
 _SZ_RANGES = {"00", "30"}
-_RETRY_DELAYS = (1, 2)
+# Free API 网关的 503 曾持续约 30 秒；SDK 关闭重试后，由服务层覆盖完整窗口。
+_RETRY_DELAYS = (1, 2, 4, 8, 16)
 
 
 class InstrumentSyncError(RuntimeError):

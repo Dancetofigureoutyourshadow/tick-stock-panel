@@ -281,8 +281,10 @@ class DepthService:
         for sym, d in depth_data.items():
             ask_vols = d.get("ask_volumes") or []
             bid_vols = d.get("bid_volumes") or []
-            ask1 = ask_vols[0] if ask_vols else None
-            bid1 = bid_vols[0] if bid_vols else None
+            # 封单量单位为手, 科创板零股等允许小数手;
+            # 统一为 float 避免缓存/落盘/API 混用 int/float。
+            ask1 = float(ask_vols[0]) if ask_vols and ask_vols[0] is not None else None
+            bid1 = float(bid_vols[0]) if bid_vols and bid_vols[0] is not None else None
             # depth 返回的 timestamp(毫秒 epoch), 回退到当前 wall-clock
             depth_ts = d.get("timestamp")
             fetched = (depth_ts / 1000.0) if isinstance(depth_ts, (int, float)) and depth_ts else now_wall
@@ -400,12 +402,13 @@ class DepthService:
         # 显式 schema: sealed_up/sealed_down 是 bool 与 None 混合, 不指定 schema
         # polars 会按首行推断类型, 后续遇到不一致 (bool vs null) 报
         # "could not append value: false of type: bool to the builder"。
+        # 封单量允许小数手(科创板零股), 用 Float64 避免 Int64 截断。
         df = pl.DataFrame(rows, schema={
             "symbol": pl.Utf8,
             "sealed_up": pl.Boolean,
             "sealed_down": pl.Boolean,
-            "ask1_vol": pl.Int64,
-            "bid1_vol": pl.Int64,
+            "ask1_vol": pl.Float64,
+            "bid1_vol": pl.Float64,
             "status": pl.Utf8,
             "fetched_at": pl.Float64,
         })
@@ -435,7 +438,7 @@ class DepthService:
 
         优先内存缓存(盘中), 回退 parquet(历史/盘后)。
         sealed: bool | None (None=待确认或降级)
-        vol: 封单量(int) | None
+        vol: 封单量(手, 允许小数) | None
         ready: sealed 数据是否就绪(False→降级标识)
         age: 距上次拉取秒数(盘后定版为 None)
         """

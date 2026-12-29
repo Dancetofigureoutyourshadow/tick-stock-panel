@@ -1373,11 +1373,18 @@ def limit_ladder(
             sym_vol = {s: v.get("vol") for s, v in sealed_map.items()}
 
             # JOIN sealed: 对每只 status=main 的票, 看 sealed 值
-            sealed_rows = pl.DataFrame({
-                "symbol": list(sym_sealed.keys()),
-                "_sealed": list(sym_sealed.values()),
-                "_sealed_vol": list(sym_vol.values()),
-            }) if sym_sealed else pl.DataFrame()
+            sealed_rows = pl.DataFrame(
+                {
+                    "symbol": list(sym_sealed.keys()),
+                    "_sealed": list(sym_sealed.values()),
+                    "_sealed_vol": list(sym_vol.values()),
+                },
+                schema={
+                    "symbol": pl.Utf8,
+                    "_sealed": pl.Boolean,
+                    "_sealed_vol": pl.Float64,
+                },
+            ) if sym_sealed else pl.DataFrame()
 
             if not sealed_rows.is_empty():
                 df = df.join(sealed_rows, on="symbol", how="left")

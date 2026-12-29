@@ -1714,7 +1714,7 @@ async def trigger_minute_sync(
                     progress("sync_minute", pct, f"正在重拉 {seg_label} 的分钟K…")
                 else:
                     action = "补拉缺口分钟K" if targeted else "拉取分钟K"
-                    progress("sync_minute", pct, f"{action}… {done}/{total} 批 [{seg_label}]")
+                    progress("sync_minute", pct, f"{action}… 进度 {done}/{total} [{seg_label}]")
 
             def _on_check(index: int, total: int) -> None:
                 job_store.progress(

@@ -765,7 +765,7 @@ def run_now(
         minute_symbols = _resolve_minute_symbols(capset, repo)
         def _minute_chunk_progress(cur: int, tot: int, seg_label: str = "") -> None:
             emit("sync_minute", 90 + int(3 * cur / tot),
-                 f"分钟K 批次 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
+                 f"分钟K 进度 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
                  stage_pct=int(100 * cur / tot), skip_log=True)
         def _minute_check(index: int, total: int) -> None:
             emit("sync_minute", 93, f"核对分钟覆盖 {index}/{total} 个分区", skip_log=True)
